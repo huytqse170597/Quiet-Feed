@@ -23,13 +23,6 @@
     row.setAttribute("aria-busy", String(pending));
     if (!disabled) {
       row.setAttribute("tabindex", "0");
-      row.addEventListener("keydown", (event) => {
-        if (event.target !== row) return;
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          if (!disabled) input.click();
-        }
-      });
     }
 
     const copy = document.createElement("div");
@@ -56,6 +49,7 @@
       // Keep short labels and edge-positioned info buttons from clipping their
       // descriptions against the popup's viewport.
       function positionTooltip() {
+        if (!info.isConnected) return;
         const rect = info.getBoundingClientRect();
         const width = tooltip.getBoundingClientRect().width;
         const left = Math.max(12, Math.min(rect.left + rect.width / 2 - width / 2,
@@ -97,6 +91,15 @@
       if (disabled || event.target.closest("label, input, button")) return;
       input.click();
     });
+    if (!disabled) {
+      row.addEventListener("keydown", (event) => {
+        if (event.target !== row) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          input.click();
+        }
+      });
+    }
     return row;
   }
 

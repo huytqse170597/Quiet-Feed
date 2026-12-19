@@ -65,6 +65,7 @@
     const stats = mergeStats(value);
     for (const key of Object.keys(stats)) {
       const counter = document.querySelector(`#stat-${key}`);
+      if (!counter) continue;
       counter.textContent = stats[key].toLocaleString();
       counter.title = counter.textContent;
     }

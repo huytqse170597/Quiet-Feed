@@ -168,6 +168,26 @@
     );
   }
 
+  function sanitizeLogEntries(value) {
+    if (!Array.isArray(value)) return [];
+    const validCategories = new Set(Object.keys(DEFAULT_STATS));
+    return value
+      .filter(
+        (entry) =>
+          entry &&
+          typeof entry === "object" &&
+          validCategories.has(entry.category) &&
+          typeof entry.text === "string",
+      )
+      .map((entry) => ({
+        ts: Number(entry.ts) || Date.now(),
+        category: entry.category,
+        text: String(entry.text).slice(0, 120),
+        url: typeof entry.url === "string" ? entry.url.slice(0, 300) : null,
+        author: typeof entry.author === "string" ? entry.author.slice(0, 80) : null,
+      }));
+  }
+
   function isFeatureKey(key) {
     return FEATURES.some((feature) => feature.key === key);
   }
@@ -283,6 +303,7 @@
     mergeStats,
     isFeatureKey,
     sanitizeFeatureChanges,
+    sanitizeLogEntries,
     isFacebookUrl,
     isPrivacyUrl,
     isMediaUrl,

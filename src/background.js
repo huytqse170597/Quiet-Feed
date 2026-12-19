@@ -14,6 +14,7 @@ const {
   mergeStats,
   isFeatureKey,
   sanitizeFeatureChanges,
+  sanitizeLogEntries,
   isFacebookUrl,
   createSerialExecutor,
   createLogger,
@@ -25,27 +26,7 @@ const runStorageMutation = createSerialExecutor();
 
 let lastFilterStatus;
 
-const LOG_CATEGORIES = new Set(["reels", "suggested", "sponsored", "custom"]);
 const MAX_LOG_ENTRIES = 100;
-
-function sanitizeLogEntries(value) {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter(
-      (entry) =>
-        entry &&
-        typeof entry === "object" &&
-        LOG_CATEGORIES.has(entry.category) &&
-        typeof entry.text === "string",
-    )
-    .map((entry) => ({
-      ts: Number(entry.ts) || Date.now(),
-      category: entry.category,
-      text: String(entry.text).slice(0, 120),
-      url: typeof entry.url === "string" ? entry.url.slice(0, 300) : null,
-      author: typeof entry.author === "string" ? entry.author.slice(0, 80) : null,
-    }));
-}
 
 function ensureStorage() {
   return runStorageMutation(async () => {

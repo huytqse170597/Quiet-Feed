@@ -1,7 +1,7 @@
 (function startQuietFeedContentScript() {
   "use strict";
 
-  const { STORAGE_KEYS, mergeSettings, pruneDisconnectedEntries } = QuietFeed;
+  const { STORAGE_KEYS, mergeSettings, pruneDisconnectedEntries, sanitizeLogEntries } = QuietFeed;
   const { PHRASES, includesPhrase, classifyFeedUnit, matchesCustomRules, isSponsoredLabel } = QuietFeedRules;
 
   const FEED_UNIT_SELECTOR = [
@@ -421,14 +421,14 @@
   }
 
   function processStories(root) {
-    if (!settings.removeStories) return;
+    if (!settings?.removeStories) return;
     selectWithin(root, STORIES_SELECTOR).forEach((element) => {
       hideElement(findStableContainer(element), null);
     });
   }
 
   function processRightRail(root) {
-    if (!settings.removeBirthdays) return;
+    if (!settings?.removeBirthdays) return;
     const rails = new Set(selectWithin(root, RIGHT_RAIL_SELECTOR));
     const ancestorRail = root instanceof Element ? root.closest(RIGHT_RAIL_SELECTOR) : null;
     if (ancestorRail) rails.add(ancestorRail);
@@ -443,7 +443,7 @@
   }
 
   function processNotifications(root) {
-    if (!settings.removeNotifications) return;
+    if (!settings?.removeNotifications) return;
     selectWithin(root, NOTIFICATION_SELECTOR).forEach((element) => {
       if (element.closest("[data-qf-placeholder], [data-qf-video-control], #qf-fallback-toast")) return;
       // Status regions also announce loading and navigation on mobile layouts.
@@ -631,20 +631,6 @@
       pendingLogEntries.unshift(...entries);
       scheduleCountFlush();
     }
-  }
-
-  function sanitizeLogEntries(value) {
-    if (!Array.isArray(value)) return [];
-    const validCategories = new Set(["reels", "suggested", "sponsored", "custom"]);
-    return value.filter(
-      (e) => e && typeof e === "object" && validCategories.has(e.category) && typeof e.text === "string"
-    ).map((e) => ({
-      ts: Number(e.ts) || Date.now(),
-      category: e.category,
-      text: String(e.text).slice(0, 120),
-      url: typeof e.url === "string" ? e.url.slice(0, 300) : null,
-      author: typeof e.author === "string" ? e.author.slice(0, 80) : null,
-    }));
   }
 
   function appendFilterLog(category, text, meta) {
