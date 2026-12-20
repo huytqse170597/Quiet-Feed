@@ -56,8 +56,8 @@ async function main() {
           async sendMessage() { return { ok: true, keys: ["www.facebook.com/reel/100/"] }; },
         },
         storage: { local: { async get() { return {}; } }, onChanged: { addListener(listener) {
-          window.configure = (removeReels) => listener({ quietFeedSettings: {
-            newValue: { cleanMode: true, removeReels, allowFriendsReels: true },
+          window.configure = (removeReels, removeSuggested = false) => listener({ quietFeedSettings: {
+            newValue: { cleanMode: true, removeReels, removeSuggested, allowFriendsReels: true },
           } }, "local");
         } } },
       };
@@ -134,6 +134,19 @@ async function main() {
     await page.evaluate(() => window.configure(false));
     await page.locator("#shelf h4").waitFor();
     assert.equal(await page.locator('[data-qf-filtered="reels"]').count(), 0);
+    await page.evaluate(() => {
+      document.querySelector("main").insertAdjacentHTML("afterbegin", `
+        <article id="suggestion"><div><span>Gợi ý cho bạn</span></div>
+          <div data-ad-rendering-role="profile_name">Page</div></article>
+        <article id="friend"><div data-ad-rendering-role="profile_name">Lee</div>
+          <div data-ad-preview="message"><span>Suggested for you</span></div>
+          <div role="article"><span>Gợi ý cho bạn</span></div></article>`);
+      window.configure(false, true);
+    });
+    await page.locator('#suggestion[data-qf-filtered="suggested"]').waitFor({ state: "attached" });
+    assert.equal(await page.locator("#friend").isVisible(), true);
+    await page.evaluate(() => window.configure(false));
+    await page.locator("#suggestion").waitFor();
     assert.deepEqual(errors, []);
     console.log("Feed hydration, reel grids, comments, recycled posts and hidden video playback passed.");
   } finally {

@@ -147,6 +147,15 @@ assert.equal(render(feed({ feedUnit: { comet_sections: { context_layout: { story
   metadata: [{ __typename: "CometStorySponsoredLabelStrategy" }],
 } } } } } })).props.category, "sponsored");
 assert.equal(render(feed({ feedUnit: { story_header: { title: { text: "Suggested for you" } } } })).props.category, "suggested");
+const actor = { subscribe_status: "CAN_SUBSCRIBE" };
+const followable = { actors: [actor] };
+assert.equal(render(feed({ feedUnit: followable })).props.category, "suggested");
+assert.ok(shown(feed({ feedUnit: { actors: [{ ...actor, friendship_status: "ARE_FRIENDS" }] } })));
+assert.ok(shown(feed({ feedUnit: { ...followable, attached_story: {} } })));
+assert.ok(shown(feed({ feedUnit: { ...followable, to: { viewer_forum_join_state: "MEMBER" } } })));
+configure({ removeSuggested: false });
+assert.ok(shown(feed({ feedUnit: followable })));
+configure();
 assert.ok(shown(reel({})));
 assert.equal(render(tray({})).props.category, "reels");
 configure({ allowFriendsReels: false });

@@ -379,6 +379,20 @@
 
   function readHeaders(element) {
     const labels = [element.getAttribute("aria-label")];
+    // Some layouts put a plain label above the author, outside any header.
+    if (settings.removeSuggested) {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT);
+      for (let i = 0; i < 60 && walker.nextNode(); i++) {
+        const node = walker.currentNode;
+        if (node.matches(AUTHOR + ", " + MESSAGE + ", " + ARTICLE)) break;
+        if (node.localName !== "span" || node.closest(EXCLUDED + ', [role="button"], [role="toolbar"]')) continue;
+        const text = node.textContent;
+        if (text.length <= 64 && classifyFeedUnit({ labels: [text] }, { removeSuggested: true })) {
+          labels.push(text);
+          break;
+        }
+      }
+    }
     const selector = 'header, h2, h3, h4, [role="heading"], a, [role="link"], [aria-label], [aria-labelledby], svg use';
     const ignored = MESSAGE + ", " + AUTHOR + ', [role="toolbar"], [role="button"], [role="comment"], [contenteditable="true"]';
     for (const node of element.querySelectorAll(selector)) {

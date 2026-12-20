@@ -131,6 +131,16 @@
       entry?.__typename === "CometStorySponsoredLabelStrategy");
   }
 
+  function isUnlabeledSuggestion(unit) {
+    // The home feed sometimes offers Follow instead of a suggestion title.
+    // Don't infer a recommendation from a shared story or a group author.
+    if (location.pathname.startsWith("/groups") || relayField(unit, "attached_story") ||
+        relayField(unit, "^to.viewer_forum_join_state")) return false;
+    const actor = relayField(unit, "^^actors[0]");
+    return relayField(actor, "subscribe_status") === "CAN_SUBSCRIBE" &&
+      relayField(actor, "friendship_status") !== "ARE_FRIENDS";
+  }
+
   function filterFeedUnit(payload) {
     const { adSettingFor, classifyFeedUnit } = globalThis.QuietFeedRules;
     const adKey = adSettingFor(location.pathname);
@@ -149,8 +159,6 @@
     }
 
     if (onFeed()) {
-      // Being able to follow an author or join a group does not mean the
-      // story was suggested. Shared posts and replies also have those flags.
       if (unitType === "GroupsYouShouldJoinFeedUnit") {
         candidates.push({ settingsKey: "removeGroupSuggestions", category: "suggested" });
       }
@@ -160,7 +168,10 @@
       const header = relayField(unit, "^story_header{$1}.^title.text", {
         $1: { location: location.pathname.startsWith("/groups") ? "groups_tab" : "homepage_stream" },
       });
-      if (header && classifyFeedUnit({ labels: [header] }, { removeSuggested: true })) {
+      const suggested = header
+        ? classifyFeedUnit({ labels: [header] }, { removeSuggested: true })
+        : !candidates.length && isUnlabeledSuggestion(unit);
+      if (suggested) {
         candidates.push({ settingsKey: "removeSuggested", category: "suggested" });
       }
     }
