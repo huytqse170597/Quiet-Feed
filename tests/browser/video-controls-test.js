@@ -29,7 +29,7 @@ async function main() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "quiet-feed-video-controls-"));
-  const chrome = spawn(process.env.QF_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  const chrome = spawn(require("./chromium-path"),
     ["--headless=new", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
     { windowsHide: true, stdio: "ignore" });
   let browser, page;
@@ -62,6 +62,14 @@ async function main() {
     const trigger = `document.querySelector('[data-qf-video-control="button"]').shadowRoot.querySelector('button')`;
     const menu = `document.querySelector('[data-qf-video-control="menu"]').shadowRoot`;
     async function click(expression) {
+      // A recycled player has a new shadow host before the first ResizeObserver
+      // pass positions it. Wait for a real hit target, not just DOM presence.
+      if (expression === trigger) await until(`(()=>{
+        const host=document.querySelector('[data-qf-video-control="button"]');
+        if(!host || getComputedStyle(host).visibility!=="visible") return false;
+        const box=host.getBoundingClientRect();
+        return document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)===host;
+      })()`);
       const box = await evaluate(`(()=>{const r=(${expression}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
       await page.call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...box });
       await page.call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...box });
@@ -88,6 +96,7 @@ async function main() {
     console.log("Download overlay preserves player/caption geometry and reserves zero layout height.");
     await click(trigger);
     await until(`${menu}.querySelector('.retry') !== null`);
+    assert.equal(await evaluate(`${menu}.activeElement?.className`), "dismiss", "Keyboard focus enters the download menu");
     assert.match(await evaluate(`${menu}.querySelector('.status').textContent`), /didn’t respond/);
     assert.equal(await evaluate(`${menu}.querySelector('.menu').getAttribute('aria-busy')`), "false");
     console.log("Missing page bridge leaves loading within three seconds and offers retry.");
@@ -163,6 +172,61 @@ async function main() {
     await page.call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     assert.equal(await evaluate(`document.querySelector('[data-qf-video-control="menu"]')===null`),true);
     console.log('Flex/grid spacing, direct player layout, light/dark menus at 320/420/768px, and Escape passed.');
+    // Reels can render multiple Relay hooks after the direct player appears.
+    // Only the actual player marker may own the button. Reusing a player must
+    // close a stale menu before a user can download the previous clip.
+    await evaluate(`(()=>{
+      const shell=document.querySelector('#fixture-player-shell');
+      const video=shell.querySelector("video"), wrapper=document.createElement("div");
+      const marker=document.createElement("span"), owner=document.createElement("span");
+      marker.id="player-marker";marker.dataset.qfVideoId="321";marker.hidden=true;
+      owner.id="owner-marker";owner.dataset.qfVideoId="999";owner.dataset.qfVideoRole="metadata";owner.hidden=true;
+      window.previousButton=document.querySelector('[data-qf-video-control="button"]');
+      wrapper.style.pointerEvents="none";
+      wrapper.append(video);shell.prepend(marker,wrapper);shell.append(owner);
+    })()`);
+    await until(`!previousButton.isConnected && document.querySelectorAll('[data-qf-video-control="button"]').length===1`);
+    await checkRoundPosition("document.querySelector('video')");
+    await click(trigger);
+    await until(`${menu}.querySelectorAll('.choice').length===4`);
+    await click(`${menu}.querySelectorAll('.choice')[2]`);
+    await until(`document.querySelector('#result').textContent.includes('321 - 1080p.mp4')`);
+    assert.match(await evaluate(`document.querySelector('#result').textContent`), /audio=https:\/\/video.fbcdn.net\/audio.m4a/);
+    await evaluate(`document.querySelector('#player-marker').dataset.qfVideoId="432"`);
+    await until(`!document.querySelector('[data-qf-video-control="menu"]')`);
+    await evaluate(`fixtureRecords["playlist{$1}"]='<MPD><Period><AdaptationSet mimeType="video/mp4"><ContentProtection/><Representation><BaseURL>https://video.fbcdn.net/drm.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>'`);
+    await click(trigger);
+    await until(`${menu}.querySelectorAll('.choice').length===2`);
+    await evaluate(`chrome.storage.local.set({ quietFeedSettings:{downloadVideos:false} })`);
+    await until(`!document.querySelector('[data-qf-video-control]')`);
+    await evaluate(`document.querySelector('#player-marker').remove();document.querySelector('#owner-marker').remove();
+      chrome.storage.local.set({ quietFeedSettings:{downloadVideos:true} })`);
+    await until(`document.querySelectorAll('[data-qf-video-control="button"]').length===1`);
+    await click(trigger);
+    await until(`${menu}.querySelectorAll('.choice').length===1`);
+    await evaluate(`document.querySelector('video').src = 'https://video.fbcdn.net/stream.m3u8'`);
+    await until(`!document.querySelector('[data-qf-video-control]')`);
+    console.log('Late Relay hooks, duplicate reel markers, recycling, protected tracks, and live toggling passed.');
+    await evaluate(`(()=>{
+      const shell=document.querySelector('#fixture-player-shell');
+      shell.removeAttribute("role");
+      shell.innerHTML='<div aria-posinset="7"><div class="CometFeedUnit">'+
+        '<div aria-hidden="true"><h4><a>Hidden name</a></h4></div>'+
+        '<div role="article" style="position:absolute"><h4><a>Comment author</a></h4>'+
+        '<span data-ad-rendering-role="story_message">Comment text</span></div>'+
+        '<div data-ad-rendering-role="profile_name"><h4 style="margin:0"><a>Yến Vy</a></h4></div>'+
+        '<div data-ad-rendering-role="story_message">Nắng sớm</div>'+
+        '<div class="CometFeedUnit"><video preload="none" src="https://video.fbcdn.net/real-layout.mp4" style="display:block;width:100%;height:160px"></video></div>'+
+        '</div></div><div aria-posinset="8"><h4><a>Next author</a></h4></div>';
+    })()`);
+    await until(`!!document.querySelector('[data-qf-video-control="button"]')`);
+    await checkRoundPosition("document.querySelector('video')");
+    await click(trigger);
+    await until(`${menu}.querySelectorAll('.choice').length===1`);
+    await click(`${menu}.querySelector('.choice')`);
+    await until(`${menu}.querySelector('.status').textContent.includes('Download started')`);
+    assert.match(await evaluate(`document.querySelector('#result').textContent`), /Yến Vy - Nắng sớm\.mp4/);
+    console.log('Feed row captions and h4 authors stay scoped to the correct post.');
     await page.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/tests/browser/video-test.html?noBridge=1&noVideoHelper=1`});
     await until("document.readyState==='complete' && !!document.querySelector('#fixture-player-shell')");
     assert.equal(await evaluate('typeof globalThis.QuietFeedVideo'),'undefined');

@@ -17,21 +17,20 @@
   </header>
   <main class="layout">
     <div class="hero">
-      <span class="eyebrow">Video download</span>
       <h1>Preparing your video</h1>
-      <p>Video and audio are combined on your device. Keep this tab open until your download finishes.</p>
+      <p>Keep this tab open while Quiet Feed combines the video and audio on your device.</p>
     </div>
     <section class="panel download-card" aria-label="Download progress">
       <div class="download-status"><span class="status-dot" aria-hidden="true"></span><p id="status" role="status" aria-live="polite">Loading download…</p></div>
       <progress id="progress" aria-label="Download progress"></progress>
       <p id="filename" class="filename"></p>
       <div class="actions">
-        <button id="cancel" class="button" type="button">Cancel</button>
+        <button id="cancel" class="button" type="button" hidden>Cancel</button>
         <button id="retry" class="button button--primary" type="button" hidden>Try again</button>
         <a id="save" class="button button--primary" hidden>Save video again</a>
       </div>
     </section>
-    <p class="privacy-note">Local only · no account required</p>
+    <p class="privacy-note">Files come directly from Facebook. Nothing is uploaded.</p>
   </main>
   <script src="../shared/ui-components.js"></script>
   <script src="download.js"></script>

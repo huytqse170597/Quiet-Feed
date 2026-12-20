@@ -1,0 +1,16 @@
+Mediabunny 1.66.8
+Copyright (c) 2026-present, Vanilagy and contributors
+
+mediabunny.min.mjs is the unmodified dist/bundles/mediabunny.min.mjs from
+the mediabunny npm package. Its Mozilla Public License 2.0 accompanies
+this copy in LICENSE. Only the local download worker imports this module.
+
+The corresponding TypeScript source is available under MPL-2.0 in the
+src/ directory of this exact release archive:
+https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz
+
+Project: https://github.com/Vanilagy/mediabunny
+Archive integrity (npm):
+sha512-/1FZuI/nWLOxvDSNTyTh5dYaVenQvAzfBm3c+jkVCiaPeuR1rSoEKS5plM8l8cJxp2TLD3BhNNtYVp4lHkh4Og==
+Bundled ESM SHA-256:
+e3792bdb58f6ea8de3d74a30b380057661a7621447a54df21090a0b3c8da8d8b

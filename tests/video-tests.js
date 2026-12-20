@@ -1,6 +1,8 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
 const { isMediaUrl, sanitizeDownload, readSources } = require("../src/shared/video.js");
 const { isMediaUrl: isUiMediaUrl, videoFilename } = require("../src/shared/features.js");
 
@@ -79,7 +81,41 @@ const delivery = readSources(42, (id, field, variables) => {
 assert.equal(delivery.id, "42");
 assert.equal(delivery.sources.length, 2);
 assert.equal(delivery.manifest, "<MPD>delivery</MPD>");
+const aliases = {
+  "^videoDeliveryLegacyFields.playable_url": sd,
+  "^videoDeliveryLegacyFields.playable_url{$1}": sd,
+  "^videoDeliveryLegacyFields.browser_native_hd_url": hd,
+  "^videoDeliveryLegacyFields.playlist{$1}": "https://video.fbcdn.net/playlist.mpd",
+  "^videoDeliveryResponseFragment.^videoDeliveryResponseResult.^^dash_manifests[0].manifest_xml": "%3CMPD%2F%3E",
+  "^videoDeliveryResponseFragment.^videoDeliveryResponseResult.^^progressive_urls.*": [
+    { __id: "unloaded", metadata: { quality: "1080p" }, progressive_url: "https://video.fbcdn.net/1080.mp4" },
+    { metadata: { quality: "HD" }, progressive_url: "https://video.fbcdn.net/not-a-file.m3u8?token=test" },
+  ],
+};
+const aliased = readSources("42", (_id, field) => aliases[field]);
+assert.deepEqual(aliased.sources.map(({ label, url }) => [label, url]),
+  [["SD", sd], ["HD", hd], ["1080p", "https://video.fbcdn.net/1080.mp4"]]);
+assert.equal(aliased.manifest, "<MPD/>");
 assert.equal(readSources("live", (_id, field) => field === "is_live_streaming").sources.length, 0);
 assert.equal(readSources("42", () => { throw new Error("missing Relay data"); }).sources.length, 0);
 assert.equal(readSources(null, () => sd).sources.length, 0);
+const hooks = {};
+const window = {
+  ___pt() {}, ___km(name, handler) { hooks[name.split(".")[0]] = handler; }, addEventListener() {},
+  ___sf(id, path) {
+    if (path === "^short_form_video_context.^playback_video") return { __id: "543" };
+    if (path === "is_live" && id === "live") return true;
+    return undefined;
+  },
+};
+vm.runInNewContext(fs.readFileSync(require.resolve("../src/video-page.js"), "utf8"), { window });
+const react = { Fragment: "fragment", jsx(type, props) { return { type, props }; } };
+const lastCmp = {};
+const player = hooks.VideoPlayerRelay({ react, lastCmp, payload: { videoId: "123" } });
+assert.equal(player.props.children[0].props["data-qf-video-id"], "123");
+assert.equal(player.props.children[1], lastCmp);
+const header = hooks.FBReelsMediaHeaderOwnerInfo({ react, lastCmp, payload: { storyData: {} } });
+assert.equal(header.props.children[0].props["data-qf-video-id"], "543");
+assert.equal(header.props.children[0].props["data-qf-video-role"], "metadata");
+assert.equal(hooks.VideoPlayerRelay({ react, lastCmp, payload: { videoId: "live" } }), lastCmp);
 console.log("Video utility URL, filename, Relay source, delivery, and live-stream tests passed.");

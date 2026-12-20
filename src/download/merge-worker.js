@@ -1,59 +1,84 @@
-import createFFmpegCore from "../../vendor/ffmpeg/ffmpeg-core.js";
+import { BlobSource, BufferTarget, Conversion, Input, MP4, Mp4OutputFormat, Output } from "../../vendor/mediabunny/mediabunny.min.mjs";
 
-// A dedicated worker/tab keeps large transfers out of the MV3 service worker.
-// Bound buffering because the WASM filesystem keeps both inputs and output in RAM.
+// Bound the combined inputs even when the CDN omits Content-Length.
 const MAX_BYTES = 256 * 1024 * 1024;
-let total = 0;
+const TOO_LARGE = "This video exceeds the 256 MiB input limit. Choose a smaller file with sound.";
+let received = 0;
+let lastUpdate = 0;
+const sizes = {};
+
+async function requestTrack(url, label) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) {
+      self.postMessage({ status: `${label} request failed. Retrying once…` });
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    try {
+      const response = await fetch(url, {
+        credentials: "omit", redirect: "follow", signal: AbortSignal.timeout(180000),
+      });
+      if (response.ok) return response;
+      await response.body?.cancel().catch(() => {});
+      if (response.status < 500 || attempt) throw new Error(`${label} request failed (HTTP ${response.status}).`);
+    } catch (error) {
+      if (error.name === "TimeoutError") throw new Error(`${label} download timed out.`);
+      if (error.name !== "TypeError") throw error;
+      if (attempt) throw new Error(`Could not reach the ${label.toLowerCase()} server. Check your connection.`);
+    }
+  }
+}
 
 async function fetchTrack(url, label) {
-  let response;
-  try {
-    // Facebook's CDN redirects some signed media requests. A previous strict
-    // redirect policy turned those redirects into a misleading
-    // "Failed to fetch"; follow them so the merge can start.
-    response = await fetch(url, { credentials: "omit", redirect: "follow", signal: AbortSignal.timeout(180000) });
-  } catch (error) {
-    const host = (() => { try { return new URL(url).host; } catch { return "unknown host"; } })();
-    throw new Error(`${label} request failed: ${error.name}: ${error.message} (${host})`);
-  }
-  if (!response.ok) throw new Error(`${label} request failed (${response.status})`);
-  if (!response.body) throw new Error(`Empty ${label} response`);
+  const response = await requestTrack(url, label);
+  if (!response.body) throw new Error(`Empty ${label.toLowerCase()} response.`);
   const reader = response.body.getReader();
   const chunks = [];
-  let size = 0;
   try {
+    sizes[label] = Number(response.headers.get("content-length")) || 0;
+    if ((sizes.Video || 0) + (sizes.Audio || 0) > MAX_BYTES) throw new Error(TOO_LARGE);
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      size += value.byteLength;
-      if (total > MAX_BYTES) throw new Error("This video is too large for local merging (256 MB input limit). Choose SD/HD with sound instead.");
+      received += value.byteLength;
+      if (received > MAX_BYTES) throw new Error(TOO_LARGE);
       chunks.push(value);
+      if (Date.now() - lastUpdate >= 200) {
+        lastUpdate = Date.now();
+        const total = sizes.Video && sizes.Audio ? sizes.Video + sizes.Audio : 0;
+        self.postMessage({ received, total });
+      }
     }
-  } catch (error) {
-    if (error.message.startsWith("This video is too large")) throw error;
-    throw new Error(`${label} download failed: ${error.name}: ${error.message}`);
   } finally { await reader.cancel().catch(() => {}); }
-  const result = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
-  return result;
+  if (!chunks.length) throw new Error(`Empty ${label.toLowerCase()} response.`);
+  return new Blob(chunks);
+}
+
+async function combine(video, audio) {
+  const target = new BufferTarget();
+  const output = new Output({ target, format: new Mp4OutputFormat() });
+  // Copy the selected tracks into one MP4 without re-encoding or changing quality.
+  const prepare = (blob, discard) => Conversion.init({
+    input: new Input({ source: new BlobSource(blob), formats: [MP4] }),
+    output, tracks: "primary", composable: true, copy: { mode: "forced" },
+    [discard]: { discard: true }, showWarnings: false,
+  });
+  const picture = await prepare(video, "audio");
+  const sound = await prepare(audio, "video");
+  // Composable conversions may be valid even when every track was discarded.
+  if (output.tracks.length !== 2) throw new Error("Missing media track");
+  await output.start();
+  await Promise.all([picture.execute(), sound.execute()]);
+  await output.finalize();
+  return target.buffer;
 }
 
 self.onmessage = async ({ data }) => {
   try {
-    // URLs were validated by the background before creating this private job.
-    self.postMessage({ status: "Fetching video and audio…" });
     const [video, audio] = await Promise.all([fetchTrack(data.url, "Video"), fetchTrack(data.audioUrl, "Audio")]);
     self.postMessage({ status: "Combining video and audio locally…" });
-    const core = await createFFmpegCore({ locateFile: (path) => new URL(`../../vendor/ffmpeg/${path}`, import.meta.url).href });
-    core.FS.writeFile("video.mp4", video);
-    core.FS.writeFile("audio.m4a", audio);
-    core.setTimeout(120000);
-    const result = core.exec("-i", "video.mp4", "-i", "audio.m4a", "-map", "0:v:0", "-map", "1:a:0",
-      "-c", "copy", "-movflags", "+faststart", "output.mp4");
-    if (result !== 0) throw new Error("Could not combine these tracks. Choose SD/HD with sound instead.");
-    const output = core.FS.readFile("output.mp4");
-    self.postMessage({ buffer: output.buffer }, [output.buffer]);
-  } catch (error) { self.postMessage({ error: error.message || String(error) }); }
+    const buffer = await combine(video, audio).catch(() => {
+      throw new Error("Could not combine these tracks. Choose SD/HD with sound instead.");
+    });
+    self.postMessage({ buffer }, [buffer]);
+  } catch (error) { self.postMessage({ error: error.message || "Could not download the video." }); }
 };

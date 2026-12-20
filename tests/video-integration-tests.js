@@ -29,7 +29,9 @@ function harness({ enabled = true, failTab = false } = {}) {
       session: {
         async set(values) { Object.assign(session, values); },
         async get(key) { return key === null ? { ...session } : { [key]: session[key] }; },
-        async remove(key) { removed.push(key); delete session[key]; },
+        async remove(keys) {
+          for (const key of Array.isArray(keys) ? keys : [keys]) { removed.push(key); delete session[key]; }
+        },
       },
     },
     downloads: {
@@ -53,6 +55,8 @@ function harness({ enabled = true, failTab = false } = {}) {
 
 async function main() {
   const direct = harness();
+  direct.session["quietFeedVideoJob:abandoned"] = { createdAt: now - 600001 };
+  direct.session["quietFeedVideoFilename:abandoned"] = { createdAt: now - 600001 };
   const response = await direct.download(request, sender);
   assert.equal(response.downloadId, 17);
   assert.equal(response.ok, true);
@@ -73,7 +77,7 @@ async function main() {
   assert.equal((await mobile.download(request, { ...sender, url: "https://m.facebook.com/watch/" })).ok, true);
 
   const hostileSenders = [
-    { ...sender, id: "another-extension" }, { ...sender, tab: undefined },
+    { ...sender, id: "another-extension" }, { ...sender, tab: undefined }, { ...sender, tab: {} },
     { ...sender, frameId: 1 }, { ...sender, frameId: undefined },
     { ...sender, url: "https://attacker.test/" },
     { ...sender, url: "https://www.facebook.com.attacker.test/" },
