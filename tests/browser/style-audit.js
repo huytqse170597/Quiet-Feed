@@ -3,7 +3,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { spawn } = require("node:child_process");
-const { connect } = require("./popup-sizing-test");
+const executablePath = require("./chromium-path");
+const { chromium } = require("playwright");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
@@ -13,24 +14,16 @@ async function main() {
     server.stdout.once("data", resolve); server.once("error", reject);
     server.once("exit", (code) => { if (code) reject(new Error(`Preview server exited: ${code}`)); });
   });
-  const chrome = spawn(require("./chromium-path"),
-    ["--headless=new", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${path.join(output, "profile")}`, "about:blank"],
-    { windowsHide: true, stdio: "ignore" });
-  let browser, page;
+  let browser;
   const findings = [];
   try {
     await serverReady;
-    const portFile = path.join(output, "profile/DevToolsActivePort");
-    for (let i = 0; i < 100 && !fs.existsSync(portFile); i++) await wait(100);
-    const [port, endpoint] = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
-    browser = await connect(`ws://127.0.0.1:${port}${endpoint}`);
-    const { targetId } = await browser.call("Target.createTarget", { url: "about:blank" });
-    page = await connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`);
-    const evaluate = async (expression) => {
-      const result = await page.call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-      if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
-      return result.result.value;
-    };
+    browser = await chromium.launch({ executablePath, headless: true });
+    const preview = await browser.newPage({ baseURL: "http://127.0.0.1:4197" });
+    preview.setDefaultTimeout(15000);
+    preview.on("pageerror", (error) => findings.push({ name: preview.url(), issues: [error.message] }));
+    const page = await preview.context().newCDPSession(preview);
+    const evaluate = (expression) => preview.evaluate(expression);
     async function inspect(name, screenshot = false) {
       const issues = await evaluate(`(()=>{
         const issues=[];
@@ -69,8 +62,8 @@ async function main() {
       })()`);
       if (issues.length) findings.push({ name, issues });
       if (screenshot) {
-        const { cssContentSize } = await page.call("Page.getLayoutMetrics");
-        const shot = await page.call("Page.captureScreenshot", { format: "png", captureBeyondViewport: true,
+        const { cssContentSize } = await page.send("Page.getLayoutMetrics");
+        const shot = await page.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true,
           clip: { x: 0, y: 0, width: cssContentSize.width, height: Math.min(cssContentSize.height, 3200), scale: 1 } });
         fs.writeFileSync(path.join(output, `${name}.png`), Buffer.from(shot.data, "base64"));
       }
@@ -78,9 +71,10 @@ async function main() {
     for (const surface of ["options", "download"]) {
       for (const width of [320, 380, 768, 1440]) {
         for (const theme of ["light", "dark"]) {
-          await page.call("Emulation.setDeviceMetricsOverride", { width, height: 850, deviceScaleFactor: 1, mobile: false });
-          await page.call("Page.navigate", { url: `http://127.0.0.1:4197/preview/${surface}.html${surface === "download" ? "#12345678-1234-4234-8234-123456789abc" : ""}` });
-          await wait(180);
+          await page.send("Emulation.setDeviceMetricsOverride", { width, height: 850, deviceScaleFactor: 1, mobile: false });
+          // A hash-only navigation would reuse the previous cancelled job.
+          await preview.goto(`/preview/${surface}.html?case=${width}-${theme}${surface === "download" ? "#12345678-1234-4234-8234-123456789abc" : ""}`);
+          await preview.waitForSelector(surface === "options" ? "#feed-features .feature-row" : "body[data-state=working] #filename");
           await evaluate(`document.documentElement.dataset.theme='${theme}'`);
           if (surface === "options") {
             await evaluate(`document.querySelector('#stat-reels').textContent='123456789012345'; document.querySelector('#new-rule-input').value='a'.repeat(200)`);
@@ -101,9 +95,9 @@ async function main() {
         }
       }
     }
-    await page.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 580, deviceScaleFactor: 1, mobile: false });
-    await page.call("Page.navigate", { url: "http://127.0.0.1:4197/preview/popup.html" });
-    await wait(200);
+    await page.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 580, deviceScaleFactor: 1, mobile: false });
+    await preview.goto("/preview/popup.html");
+    await preview.waitForSelector("#feature-list .feature-row");
     for (const theme of ["light", "dark"]) {
       await evaluate(`document.documentElement.dataset.theme='${theme}'`);
       for (const tab of ["feed", "distractions", "privacy", "behavior"]) {
@@ -119,22 +113,16 @@ async function main() {
         }
       }
     }
-    await page.call("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
+    await page.send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
     await inspect("popup-forced-colors", true);
-    await page.call("Emulation.setEmulatedMedia", { features: [] });
-    await page.call("Page.navigate", { url: "http://127.0.0.1:4197/src/popup/popup-test.html" });
-    for (let i = 0; i < 100; i++) {
-      if (await evaluate("['passed','failed'].includes(document.documentElement.dataset.testStatus)")) break;
-      await wait(100);
-    }
+    await page.send("Emulation.setEmulatedMedia", { features: [] });
+    await preview.goto("/src/popup/popup-test.html");
+    await preview.waitForFunction(() => ["passed", "failed"].includes(document.documentElement.dataset.testStatus));
     console.log("Popup interactions:", await evaluate("document.documentElement.dataset.testStatus"));
     if(await evaluate("document.documentElement.dataset.testStatus") !== 'passed') findings.push({name:'Popup interactions',issues:[await evaluate("document.querySelector('#browser-test-results')?.textContent")]});
-    await page.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 740, deviceScaleFactor: 1, mobile: false });
-    await page.call("Page.navigate", { url: "http://127.0.0.1:4197/tests/browser/responsive-test.html" });
-    for(let i=0;i<130;i++) {
-      if(await evaluate("['passed','failed'].includes(document.documentElement.dataset.responsiveStatus)")) break;
-      await wait(100);
-    }
+    await page.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 740, deviceScaleFactor: 1, mobile: false });
+    await preview.goto("/tests/browser/responsive-test.html");
+    await preview.waitForFunction(() => ["passed", "failed"].includes(document.documentElement.dataset.responsiveStatus));
     if(await evaluate("document.documentElement.dataset.responsiveStatus") !== 'passed') findings.push({name:'Facebook responsive controls',issues:[await evaluate("document.querySelector('#results').textContent")]});
     await evaluate(`(()=>{
       const gallery=document.createElement('section');gallery.id='style-gallery';
@@ -145,16 +133,14 @@ async function main() {
       await evaluate(`responsiveListeners.forEach(listener=>listener({quietFeedTheme:{newValue:'${theme}'}},'local'))`);
       const background = await evaluate("getComputedStyle(document.querySelector('#style-gallery .qf-placeholder')).backgroundColor");
       if(background !== (theme==='light'?'rgb(255, 255, 255)':'rgb(36, 37, 38)'))findings.push({name:'Facebook theme '+theme,issues:[background]});
-      const screenshot=await page.call('Page.captureScreenshot',{format:'png'});
+      const screenshot=await page.send('Page.captureScreenshot',{format:'png'});
       fs.writeFileSync(path.join(output,`facebook-${theme}.png`),Buffer.from(screenshot.data,'base64'));
     }
     console.log(JSON.stringify({ output, findings }, null, 2));
     fs.writeFileSync(path.join(output, "findings.json"), JSON.stringify(findings, null, 2));
     if (findings.length) process.exitCode = 1;
   } finally {
-    page?.socket.close();
-    if (browser) { await browser.call("Browser.close").catch(() => {}); browser.socket.close(); }
-    if (chrome.exitCode === null) chrome.kill();
+    await browser?.close();
     server.kill();
   }
 }
