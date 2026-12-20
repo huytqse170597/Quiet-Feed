@@ -1,5 +1,6 @@
 (async function runResponsiveTests() {
   "use strict";
+  /* global responsiveSettings, responsiveListeners */
   const results = [];
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const check = (condition, message) => { if (!condition) throw new Error(message); results.push(message); };
@@ -16,12 +17,14 @@
     check(document.querySelector('[aria-label="Stories"]').classList.contains("qf-hidden"), "Stories are hidden without hiding the root shell");
     // Responsive layouts recycle the same marker with another video ID.
     const marker = document.querySelector("[data-qf-video-id]");
-    const firstControl = marker.firstElementChild;
+    const control = () => document.querySelector('#player [data-qf-video-control="button"]');
+    await until(control);
+    const firstControl = control();
     marker.dataset.qfVideoId = "456";
-    await until(() => marker.firstElementChild && marker.firstElementChild !== firstControl);
-    check(marker.children.length === 1, "Recycled video markers have one fresh control");
+    await until(() => control() && control() !== firstControl);
+    check(document.querySelectorAll('#player [data-qf-video-control="button"]').length === 1, "Recycled video markers have one fresh control");
     const nextPost = document.createElement("article");
-    nextPost.textContent = "Sponsored post added during loading";
+    nextPost.innerHTML = "<header>Sponsored</header>Post added during loading";
     document.querySelector('[role="feed"]').append(nextPost);
     const churn = setInterval(() => {
       document.getElementById("loading").firstChild.data = `Loading ${Date.now()}`;
@@ -41,7 +44,7 @@
     check(fullScans === 0, "Unrelated mutations do not rescan the whole page for videos");
     // Mobile navigation can replace the body while extension listeners remain.
     const nextBody = document.createElement("body");
-    nextBody.innerHTML = '<main><article id="next-sponsored">Sponsored replacement</article><span data-qf-video-id="789"></span></main>';
+    nextBody.innerHTML = '<main><article id="next-sponsored"><header>Sponsored</header>Replacement</article><span data-qf-video-id="789"></span><video></video></main>';
     originalBody.replaceWith(nextBody);
     await until(() => nextBody.querySelector(".qf-hidden") && nextBody.querySelector("[data-qf-video-control]") && nextBody.querySelector("#qf-indicator"));
     check(true, "Filters, indicator, and video controls recover after body replacement");

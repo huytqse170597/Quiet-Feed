@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const root = path.resolve(__dirname, "../..");
-const executable = process.env.QF_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+const executable = require("./chromium-path");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function connect(url) {
@@ -96,7 +96,7 @@ async function main() {
     assert.ok(geometry.rows > 0, "Popup rendered real extension settings");
     for(const theme of ['light','dark']) {
       await page.call('Runtime.evaluate',{expression:`chrome.storage.local.set({quietFeedTheme:'${theme}'})`,awaitPromise:true});
-      for(const tab of ['feed','distractions','privacy']) {
+      for(const tab of ['feed','distractions','privacy','behavior']) {
         await page.call('Runtime.evaluate',{expression:`document.querySelector('#tab-${tab}').click();window.scrollTo(0,0)`});
         const measured=await page.call('Runtime.evaluate',{expression:`(()=>{
           const root=document.documentElement;return {
@@ -127,7 +127,7 @@ async function main() {
         fs.writeFileSync(path.join(profile,`popup-${tab}-${theme}.png`),Buffer.from(shot.data,'base64'));
       }
     }
-    console.log('Actual popup: all three categories, light/dark themes, and single-scroll layout passed.');
+    console.log('Actual popup: all four categories, light/dark themes, and single-scroll layout passed.');
     const screenshot = await page.call("Page.captureScreenshot", { format: "png" });
     const screenshotPath = path.join(profile, "popup.png");
     fs.writeFileSync(screenshotPath, Buffer.from(screenshot.data, "base64"));

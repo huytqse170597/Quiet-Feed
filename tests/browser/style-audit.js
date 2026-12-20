@@ -4,7 +4,6 @@ const path = require("node:path");
 const os = require("node:os");
 const { spawn } = require("node:child_process");
 const { connect } = require("./popup-sizing-test");
-const root = path.resolve(__dirname, "../..");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
@@ -14,7 +13,7 @@ async function main() {
     server.stdout.once("data", resolve); server.once("error", reject);
     server.once("exit", (code) => { if (code) reject(new Error(`Preview server exited: ${code}`)); });
   });
-  const chrome = spawn(process.env.QF_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  const chrome = spawn(require("./chromium-path"),
     ["--headless=new", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${path.join(output, "profile")}`, "about:blank"],
     { windowsHide: true, stdio: "ignore" });
   let browser, page;
@@ -96,8 +95,8 @@ async function main() {
               await inspect(`${surface}-${width}-${theme}-${state}`);
             }
           } else {
-            await evaluate(`document.querySelector('#reload-alert').hidden=false;document.querySelector('#reload-copy').textContent='Reload Facebook to apply your updated settings.'`);
-            await inspect(`${surface}-${width}-${theme}-reload`);
+            await evaluate(`document.querySelector("#reset-stats").click()`);
+            await inspect(`${surface}-${width}-${theme}-dialog`);
           }
         }
       }
@@ -107,8 +106,9 @@ async function main() {
     await wait(200);
     for (const theme of ["light", "dark"]) {
       await evaluate(`document.documentElement.dataset.theme='${theme}'`);
-      for (const tab of ["feed", "distractions", "privacy"]) {
+      for (const tab of ["feed", "distractions", "privacy", "behavior"]) {
         await evaluate(`document.querySelector('#tab-${tab}').click();window.scrollTo(0,0)`);
+        await wait(140);
         await inspect(`popup-${tab}-${theme}`, true);
         const count = await evaluate("document.querySelectorAll('.feature-info').length");
         for(let index=0;index<count;index++) {
@@ -128,7 +128,7 @@ async function main() {
       await wait(100);
     }
     console.log("Popup interactions:", await evaluate("document.documentElement.dataset.testStatus"));
-    if(await evaluate("document.documentElement.dataset.testStatus") !== 'passed') findings.push({name:'Popup interactions',issues:['Browser suite failed']});
+    if(await evaluate("document.documentElement.dataset.testStatus") !== 'passed') findings.push({name:'Popup interactions',issues:[await evaluate("document.querySelector('#browser-test-results')?.textContent")]});
     await page.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 740, deviceScaleFactor: 1, mobile: false });
     await page.call("Page.navigate", { url: "http://127.0.0.1:4197/tests/browser/responsive-test.html" });
     for(let i=0;i<130;i++) {
@@ -136,8 +136,6 @@ async function main() {
       await wait(100);
     }
     if(await evaluate("document.documentElement.dataset.responsiveStatus") !== 'passed') findings.push({name:'Facebook responsive controls',issues:[await evaluate("document.querySelector('#results').textContent")]});
-    const pageHooks=fs.readFileSync(path.join(root,'src/page-hook.js'),'utf8');
-    await evaluate(`(${pageHooks.slice(pageHooks.indexOf('function installPageStyle()'),pageHooks.indexOf('function incrementCounter('))})()`);
     await evaluate(`(()=>{
       const gallery=document.createElement('section');gallery.id='style-gallery';
       gallery.innerHTML='<div class="qf-placeholder"><span>Filtered sponsored post with a long description that should wrap inside the feed.</span><button class="qf-show-button">Show post</button></div><div class="qf-removed-placeholder"><span>Removed suggested content</span><button class="qf-removed-btn">Show post</button></div>';

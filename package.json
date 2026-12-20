@@ -1,14 +1,27 @@
 {
   "name": "quiet-feed",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "No-build source for the Quiet Feed browser extension.",
   "scripts": {
-    "test": "node tests/run-tests.js && node tests/relay-tests.js && node tests/runtime-tests.js && node tests/privacy-tests.js && node tests/theme-tests.js && node tests/video-tests.js && node tests/video-integration-tests.js",
+    "test": "node tests/run-tests.js && node tests/relay-tests.js && node tests/runtime-tests.js && node tests/privacy-tests.js && node tests/theme-tests.js && node tests/video-tests.js && node tests/video-integration-tests.js && node tests/filter-tests.js && node tests/settings-tests.js",
     "test:video-media": "node tests/video-media-test.js",
     "test:browser": "node tests/browser/popup-test-server.js",
     "test:popup-sizing": "node tests/browser/popup-sizing-test.js",
     "test:video-controls": "node tests/browser/video-controls-test.js",
-    "test:styles": "node tests/browser/style-audit.js && node tests/browser/popup-sizing-test.js && node tests/browser/video-controls-test.js"
+    "test:styles": "node tests/browser/style-audit.js && node tests/browser/popup-sizing-test.js && node tests/browser/video-controls-test.js",
+    "lint": "eslint src tests scripts",
+    "build": "node scripts/package.js",
+    "test:extension": "node tests/browser/extension-test.js && node tests/browser/react-test.js && node tests/browser/feed-edge-test.js",
+    "benchmark": "node tests/browser/benchmark.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "fflate": "^0.8.4",
+    "globals": "^17.15.0",
+    "playwright": "^1.66.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

@@ -11,7 +11,8 @@ const executablePath = require("./browser/chromium-path");
 const { chromium } = require("playwright");
 
 (async () => {
-  const root = path.resolve(__dirname, "..");
+  const root = path.resolve(__dirname, "../dist/quiet-feed-" + require("../manifest.json").version);
+  assert.ok(fs.existsSync(path.join(root, "manifest.json")), "Run npm run build first");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "quiet-feed-media-"));
   const videoPath = path.join(directory, "video.mp4");
   const audioPath = path.join(directory, "audio.m4a");

@@ -64,6 +64,8 @@ http
     const target = path.resolve(root, `.${pathname}`);
     const relative = path.relative(root, target);
     if (
+      !/^\/(?:src|tests\/browser|icons)\//.test(pathname) ||
+      !Object.hasOwn(contentTypes, path.extname(target)) ||
       relative.startsWith("..") ||
       path.isAbsolute(relative) ||
       !fs.existsSync(target) ||

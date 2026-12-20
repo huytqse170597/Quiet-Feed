@@ -16,7 +16,7 @@
   };
 
   try {
-    const feedFeatureCount = QuietFeed.FEATURES.filter((feature) => ["feed", "behavior"].includes(feature.group)).length;
+    const feedFeatureCount = QuietFeed.FEATURES.filter((feature) => feature.group === "feed").length;
     await waitFor(() => document.querySelectorAll("#feature-list .feature-row").length === feedFeatureCount, "Feed tab did not render");
     check(document.querySelectorAll("#feature-list .feature-row").length === feedFeatureCount, "Feed tab shows all feed settings");
     const infoButton = document.querySelector(".feature-info");
@@ -45,14 +45,20 @@
     check(document.querySelectorAll("#feature-list .feature-row").length === 3, "Privacy tab shows all three controls");
     check([...document.querySelectorAll("#feature-list input")].every((input) => !input.checked), "Privacy controls default to disabled");
     check(!document.querySelector("#privacy-note").hidden, "Privacy limitations are visible");
-    check(document.querySelector("#pause-filters").hidden, "Feed pause is separate from privacy");
+    document.querySelector("#pause-filters").click();
+    await waitFor(() => document.querySelector("#pause-filters").dataset.paused === "true", "Could not pause");
+    check(document.querySelector("#pause-filters").textContent.includes("Resume"), "Pause offers immediate resume");
+    document.querySelector("#pause-filters").click();
+    await waitFor(() => window.__quietFeedTest.store.quietFeedPausedUntil === 0, "Could not resume");
     check(document.querySelector("#filter-panel").getAttribute("aria-labelledby") === "tab-privacy", "Privacy panel has the selected tab label");
     document.querySelector("#feature-hideReadReceipts").click();
     await waitFor(() => window.__quietFeedTest.settings.hideReadReceipts === true, "Privacy toggle did not save");
     await waitFor(() => !document.querySelector("#feature-hideReadReceipts").disabled, "Privacy save did not finish");
     check(window.__quietFeedTest.settings.removeReels, "Privacy toggle preserves feed settings");
-    check(document.querySelector("#reload-alert").hidden, "Privacy save does not offer a feed-only reload");
+    check(!document.querySelector("#reload-privacy").hidden, "The privacy reload stays available");
     document.querySelector('[data-category-action="defaults"]').click();
+    await waitFor(() => document.querySelector("#suggested-confirm").open, "Reset needs confirmation");
+    document.querySelector('#suggested-confirm [value="confirm"]').click();
     await waitFor(() => window.__quietFeedTest.settings.hideReadReceipts === false, "Privacy defaults did not reset");
     await waitFor(() => !document.querySelector("#feature-hideReadReceipts").disabled, "Privacy defaults save did not finish");
     check(window.__quietFeedTest.settings.removeReels, "Privacy defaults preserve feed settings");
@@ -71,28 +77,23 @@
     await waitFor(() => document.querySelector("#suggested-confirm").open, "Confirmation dialog did not reopen");
     document.querySelector('#suggested-confirm [value="confirm"]').click();
     await waitFor(() => document.querySelector("#feature-removeSuggested").checked, "Confirmed setting did not save");
-    await waitFor(() => !document.querySelector("#reload-alert").hidden, "Reload prompt did not appear");
-    check(!document.querySelector("#reload-alert").hidden, "Setting change shows reload prompt");
-
-    const singleUpdatesBeforeFallback = window.__quietFeedTest.messages.filter(
-      (message) => message.type === "QF_SET_FEATURE",
-    ).length;
+    await waitFor(() => window.__quietFeedTest.settings.removeSuggested, "Change did not persist");
+    const disable = document.querySelector('[data-category-action="disable"]');
+    await waitFor(() => !disable.disabled, "Category actions did not unlock");
     window.__quietFeedTest.rejectBatchUpdates = true;
-    document.querySelector('[data-category-action="disable"]').click();
-    await waitFor(
-      () => [...document.querySelectorAll("#feature-list input")].every((input) => !input.checked),
-      "Batch disable did not finish",
-    );
-    check(
-      window.__quietFeedTest.messages.some((message) => message.type === "QF_SET_FEATURES"),
-      "Category action uses batch update",
-    );
-    check(
-      window.__quietFeedTest.messages.filter((message) => message.type === "QF_SET_FEATURE").length >
-        singleUpdatesBeforeFallback,
-      "Category action falls back for an older service worker",
-    );
+    disable.click();
+    await waitFor(() => document.querySelector("#toast").dataset.error === "true", "Failed save not shown");
+    check(window.__quietFeedTest.settings.removeReels, "Failed batch does not partially update switches");
     window.__quietFeedTest.rejectBatchUpdates = false;
+    disable.click();
+    await waitFor(() => [...document.querySelectorAll("#feature-list input")].every((input) => !input.checked),
+      "Batch disable did not finish");
+    check(window.__quietFeedTest.messages.some((message) => message.type === "QF_SET_FEATURES"),
+      "Category action uses batch update");
+    check(window.__quietFeedTest.settings.showIndicator, "Feed bulk action leaves tools unchanged");
+    document.querySelector("#tab-behavior").click();
+    check(document.querySelectorAll("#feature-list .feature-row").length === 3, "Tools tab shows all controls");
+    document.querySelector("#tab-feed").click();
 
     const firstRow = document.querySelector("#feature-list .feature-row");
     firstRow.dispatchEvent(new MouseEvent("click", { bubbles: true }));
