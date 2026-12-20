@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Quiet Feed</title>
+    <link rel="icon" href="../../icons/icon-32.png">
     <link rel="stylesheet" href="../shared/theme.css">
     <link rel="stylesheet" href="popup.css">
   </head>
@@ -12,73 +13,60 @@
       <img class="header__icon" src="../../icons/icon-48.png" alt="">
       <div class="header__copy">
         <strong>Quiet Feed</strong>
-        <span id="version">Loading…</span>
-      </div>
-      <div id="theme-toggle-mount"></div>
-      <button class="button button--text" id="open-options" type="button">Settings</button>
-    </header>
-
-    <main class="main">
-      <section class="stats panel" aria-labelledby="stats-title">
-        <span class="eyebrow" id="stats-title">Blocked content</span>
-        <div class="stats__grid">
-          <div class="stat"><span>Reels</span><strong id="stat-reels">0</strong></div>
-          <div class="stat"><span>Suggested</span><strong id="stat-suggested">0</strong></div>
-          <div class="stat"><span>Sponsored</span><strong id="stat-sponsored">0</strong></div>
-          <div class="stat"><span>Custom</span><strong id="stat-custom">0</strong></div>
+        <div id="filter-health" class="filter-health" data-status="waiting" role="status">
+          <span class="filter-health__dot" aria-hidden="true"></span>
+          <span id="filter-health-label">Checking status…</span>
+          <button id="health-reload" type="button" hidden>Reload</button>
         </div>
+      </div>
+      <button id="pause-filters" class="button" type="button" disabled title="Pause feed filters only">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h3v12H4zm5 0h3v12H9z"/><path d="M4 2v12l10-6z"/></svg>
+        <span>Pause 5 min</span>
+      </button>
+      <button class="button" id="open-options" type="button" title="All settings and activity" aria-label="All settings and activity">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>
+      </button>
+    </header>
+    <main>
+      <section class="summary" aria-label="Filter activity">
+        <div class="stats" aria-label="Items hidden by type">
+        <div class="stat"><span>Reels</span><strong id="stat-reels">0</strong></div>
+        <div class="stat"><span>Suggested</span><strong id="stat-suggested">0</strong></div>
+        <div class="stat"><span>Sponsored</span><strong id="stat-sponsored">0</strong></div>
+        <div class="stat"><span>Custom</span><strong id="stat-custom">0</strong></div>
+      </div>
       </section>
-
-      <div class="filter-health" id="filter-health" data-status="waiting" role="status" aria-live="polite">
-        <span class="filter-health__dot" aria-hidden="true"></span>
-        <span id="filter-health-label">Checking filter status…</span>
-        <button class="filter-health__action" id="health-reload" type="button" hidden>Reload</button>
+      <div class="filter-tabs" role="tablist" aria-label="Settings">
+        <button id="tab-feed" type="button" role="tab" aria-selected="true" aria-controls="filter-panel" data-tab="feed">Feed</button>
+        <button id="tab-distractions" type="button" role="tab" aria-selected="false" aria-controls="filter-panel" data-tab="distractions" tabindex="-1">Distractions</button>
+        <button id="tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="filter-panel" data-tab="privacy" tabindex="-1">Privacy</button>
+        <button id="tab-behavior" type="button" role="tab" aria-selected="false" aria-controls="filter-panel" data-tab="behavior" tabindex="-1">Tools</button>
       </div>
-
-      <div class="filter-tabs" role="tablist" aria-label="Setting categories">
-        <button class="filter-tab" id="tab-feed" type="button" role="tab" aria-selected="true" aria-controls="filter-panel" data-tab="feed">Feed content</button>
-        <button class="filter-tab" id="tab-distractions" type="button" role="tab" aria-selected="false" aria-controls="filter-panel" data-tab="distractions" tabindex="-1">Distractions</button>
-        <button class="filter-tab" id="tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="filter-panel" data-tab="privacy" tabindex="-1">Privacy</button>
-      </div>
-
-      <div class="category-actions" aria-label="Category actions">
-        <button class="button button--text" type="button" data-category-action="enable">Enable all</button>
-        <button class="button button--text" type="button" data-category-action="disable">Disable all</button>
-        <button class="button button--text" type="button" data-category-action="defaults">Defaults</button>
-        <button class="button button--text" type="button" id="pause-filters">Pause 5 min</button>
-      </div>
-
       <section id="filter-panel" role="tabpanel" aria-labelledby="tab-feed">
+        <div class="feature-list" id="feature-list"></div>
         <div class="privacy-note" id="privacy-note" hidden>
-          <p>Best effort on Facebook and Messenger. Reload open tabs after enabling. Previously sent activity cannot be undone.</p>
+          <p>Best effort. Encrypted chats may not be covered. Reload open tabs after changes.</p>
           <button class="button button--text" id="reload-privacy" type="button">Reload Facebook and Messenger</button>
         </div>
-        <div class="feature-list" id="feature-list"></div>
-      </section>
-
-      <div class="reload-alert" id="reload-alert" role="status" hidden>
-        <span id="reload-copy">Setting saved.</span>
-        <div class="reload-alert__actions">
-          <button class="button button--text" id="dismiss-reload" type="button">Not now</button>
-          <button class="button button--primary" id="reload-facebook" type="button">Reload</button>
+        <div class="category-actions" role="group" aria-label="Apply to this tab only">
+          <button class="button button--text" type="button" data-category-action="enable">Enable all</button>
+          <button class="button button--text" type="button" data-category-action="disable">Disable all</button>
+          <button class="button button--text" type="button" data-category-action="defaults">Defaults</button>
         </div>
-      </div>
-      <div class="save-status" id="save-status" role="alert" hidden></div>
+      </section>
     </main>
 
-    <footer class="footer">Local only · no account required</footer>
-
-    <dialog class="confirmation-dialog" id="suggested-confirm">
+    <div id="toast" class="toast" role="status" hidden></div>
+    <dialog class="confirmation-dialog" id="suggested-confirm" aria-labelledby="confirm-title" aria-describedby="confirm-copy">
       <div class="confirmation-dialog__body">
-        <h2>Remove suggested content?</h2>
-        <p id="suggested-confirm-copy"></p>
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-copy"></p>
       </div>
       <form class="confirmation-dialog__actions" method="dialog">
         <button class="button" value="cancel" autofocus>Cancel</button>
-        <button class="button button--primary" value="confirm">Enable filter</button>
+        <button class="button button--primary" value="confirm">Confirm</button>
       </form>
     </dialog>
-
     <script src="../shared/features.js"></script>
     <script src="../shared/ui-components.js"></script>
     <script src="popup.js"></script>

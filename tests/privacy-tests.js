@@ -10,8 +10,7 @@ function harness({ csp = false } = {}) {
   const definitions = new Map();
   const listeners = [];
   const messages = [];
-  let context;
-  context = vm.createContext({ console, location: { origin: "https://www.facebook.com" },
+  const context = vm.createContext({ console, location: { origin: "https://www.facebook.com" },
     document: {
       createTextNode: (text) => text,
       createElement: () => ({ text: "", appendChild(text) { this.text += text; } }),

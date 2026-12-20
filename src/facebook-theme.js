@@ -30,7 +30,8 @@
   });
   const initialRevision = revision;
   chrome.storage.local.get(key).then((stored) => {
-    if (revision === initialRevision) setPreference(stored[key]);
+    // A new install must leave the account’s saved Facebook theme alone.
+    if (revision === initialRevision && ["light", "dark", "system"].includes(stored[key])) setPreference(stored[key]);
   }).catch(() => {});
   system.addEventListener("change", () => { if (preference === "system") publish(); });
   window.postMessage({ source: "quiet-feed-theme-extension", type: "QFT_QUERY" }, location.origin);

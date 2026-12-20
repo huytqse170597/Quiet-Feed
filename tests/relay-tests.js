@@ -45,6 +45,8 @@ const records = {
   video1: {
     __id: "video1",
     __typename: "Video",
+    playable_url: "sd",
+    'playable_url(quality:"HD")': "hd",
     video_delivery_response: { __ref: "delivery1" },
   },
   delivery1: {
@@ -68,6 +70,8 @@ const records = {
   arg1: {
     __id: "arg1",
     'video_delivery_response(video_delivery_request:{"quality":"HD"})': { __ref: "d1" },
+    'story_header(location:"groups_tab")': "group",
+    'variant(first:1,second:2)': "right",
   },
 };
 
@@ -84,6 +88,10 @@ assert.equal(
   "123",
 );
 assert.equal(relay.read("ad1", "ad_id"), "123");
+assert.equal(relay.read("video1", "playable_url"), "sd");
+assert.equal(relay.read("video1", "playable_url{$1}", { $1: { quality: "HD" } }), "hd");
+assert.equal(relay.read("arg1", "variant{$1}", { $1: { second: 2, first: 1 } }), "right");
+assert.equal(relay.read("arg1", "story_header{$1}", { $1: { location: "homepage_stream" } }), undefined);
 
 const progressive = relay.read(
   "video1",
@@ -109,6 +117,29 @@ assert.equal(
 assert.equal(relay.read("missing", "anything"), undefined);
 assert.equal(relay.read("feed1", ""), records.feed1);
 assert.equal(relay.read("feed1", null), undefined);
+
+// Navigation can replace both the current Fiber and the underlying store.
+// Feed scans must not walk the root for every missing record.
+let now = 0;
+let scans = 0;
+let currentSource = { get: (id) => id === "a" ? { name: "one" } : null };
+const navigating = createRelay({});
+navigating.context.Date = { now: () => now };
+navigating.context.document.querySelectorAll = () => {
+  scans++;
+  const environment = { getStore: () => ({ getSource: () => currentSource }) };
+  const current = { memoizedProps: { value: { environment } } };
+  return [{ __reactContainer$test: { stateNode: { current } } }];
+};
+assert.equal(navigating.relay.read("a", "name"), "one");
+for (let i = 0; i < 1000; i++) navigating.relay.read("missing" + i, "name");
+assert.equal(scans, 1);
+now += 501;
+currentSource = { get: () => ({ name: "two" }) };
+assert.equal(navigating.relay.read("b", "name"), "two");
+assert.equal(scans, 2);
+currentSource = { get: () => { throw new Error("Unmounted"); } };
+assert.equal(navigating.relay.getRecord("b", true), null);
 
 // Facebook's legacy runtime assigns ___sf again when Relay initializes. The
 // setter trap must keep the plain-record reader in place.

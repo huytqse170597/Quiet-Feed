@@ -1,7 +1,4 @@
-// Facebook stopped exposing the Relay RecordSourceProxy as window.___rs, and
-// Relay records are now plain objects instead of the old record API. This
-// replaces the runtime's ___sf() lookup with one that can read records from a
-// live Relay store source discovered through React fibers.
+// Read the live Relay store without rewriting Relay factories or payloads.
 (function initializeQuietFeedRelayReader(global) {
   "use strict";
 
@@ -11,19 +8,16 @@
   const MAX_FIBERS = 30000;
   const SOURCE_RETRY_MS = 500;
   let recordSource = null;
-  let sourceCheckedAt = 0;
-
-  function getLegacySource() {
-    const source = global.___rs;
-    return source && typeof source.get === "function" ? source : null;
-  }
+  let sourceCheckedAt = -Infinity;
 
   function findRecordSource() {
-    const roots = document.querySelectorAll('[id^="mount_0_0"]');
+    const roots = document.querySelectorAll('[id^="mount_"], #root');
     for (const root of roots) {
       const key = Object.keys(root).find((name) => name.startsWith("__reactContainer$"));
       if (!key) continue;
-      const source = scanFiberTree(root[key]);
+      // React swaps between the current and work-in-progress tree on commits.
+      const container = root[key];
+      const source = scanFiberTree(container?.stateNode?.current || container);
       if (source) return source;
     }
     return null;
@@ -40,7 +34,7 @@
 
       const props = fiber.memoizedProps;
       if (props && typeof props === "object") {
-        const environment = props.environment;
+        const environment = props.environment || props.value?.environment;
         if (environment && typeof environment.getStore === "function") {
           try {
             const store = environment.getStore();
@@ -59,46 +53,52 @@
   }
 
   function getSource(force) {
-    const legacy = getLegacySource();
-    if (legacy) return legacy;
     const now = Date.now();
-    if (recordSource) return recordSource;
-    if (!force && now - sourceCheckedAt < SOURCE_RETRY_MS) return null;
+    if (!force && (recordSource || now - sourceCheckedAt < SOURCE_RETRY_MS)) return recordSource;
     sourceCheckedAt = now;
     recordSource = findRecordSource();
     return recordSource;
   }
 
   function getRecord(id, force) {
-    if (id == null) return null;
+    if (id === null || id === undefined) return null;
     if (typeof id === "object") return id;
     const key = String(id);
     const source = getSource(force);
     if (!source) return null;
-    const record = source.get(key);
-    if (record) return record;
-    if (force) return null;
-    // The page may have navigated and replaced its Relay store.
-    recordSource = null;
+    try {
+      const record = source.get(key);
+      if (record) return record;
+    } catch {
+      // A disconnected store can throw during navigation.
+      recordSource = null;
+    }
+    // A missing field or partial list is common. Bound re-discovery to one
+    // scan per interval, even when hundreds of linked IDs are unavailable.
+    if (force || Date.now() - sourceCheckedAt < SOURCE_RETRY_MS) return null;
     const refreshed = getSource(true);
-    return refreshed ? refreshed.get(key) || null : null;
+    if (!refreshed || refreshed === source) return null;
+    try { return refreshed.get(key) || null; } catch { return null; }
   }
 
   // Relay fields carrying arguments use keys such as
   // `video_delivery_response(video_delivery_request:{...})`.
   function fieldValue(record, name, args) {
-    if (record == null) return undefined;
-    if (name in Object(record)) return record[name];
-    if (!args || typeof args !== "object") return undefined;
-    const argString = Object.entries(args)
-      .map(([key, value]) => `${key}:${JSON.stringify(value)}`)
+    if (record === null || record === undefined) return undefined;
+    if (!args || typeof args !== "object") return Object.hasOwn(record, name) ? record[name] : undefined;
+    const argString = Object.keys(args).sort()
+      .map((key) => `${key}:${JSON.stringify(args[key])}`)
       .join(",");
     const candidates = [`${name}(${argString})`, `${name}{${JSON.stringify(args)}}`];
     for (const candidate of candidates) {
-      if (candidate in Object(record)) return record[candidate];
+      if (Object.hasOwn(record, candidate)) return record[candidate];
     }
-    // Field argument ordering is not guaranteed by Relay. Only use a
-    // prefix match when it is unambiguous.
+    // Only fall back to the plain field after looking up the requested
+    // variant. Otherwise a plain SD URL shadows playable_url(quality:"HD").
+    if (Object.hasOwn(record, name)) return record[name];
+    // Delivery requests vary as Facebook adds optional fields. An unrelated
+    // story header or a URL with a different quality is not interchangeable.
+    if (name !== "video_delivery_response") return undefined;
     const matches = Object.keys(record).filter(
       (key) => key.startsWith(`${name}(`) || key.startsWith(`${name}{`),
     );
@@ -154,11 +154,11 @@
   function read(id, path, variables) {
     if (typeof path !== "string") return undefined;
     let value = getRecord(id);
-    if (value == null) return undefined;
+    if (value === null || value === undefined) return undefined;
 
     const parts = path.replace(/\[(\d+)]/g, ".$1").split(".").filter(Boolean);
     for (const part of parts) {
-      if (value == null) return undefined;
+      if (value === null || value === undefined) return undefined;
       if (part === "*") return value;
       if (/^\d+$/.test(part)) {
         value = value[Number(part)];
@@ -172,11 +172,9 @@
     return value;
   }
 
-  // Keep the runtime's public name working for page-hook.js, video-page.js,
-  // and any other Facebook page script that uses the same lookup. Facebook's
-  // legacy runtime defines ___sf later, while its Relay module initializes, so
-  // a plain assignment here would be overwritten. A setter trap keeps this
-  // reader active for the lifetime of the page.
+  global.QuietFeedRelay = Object.freeze({ read, getRecord, getSource });
+  // Older page scripts may initialize the legacy lookup after our reader.
+  // Preserve the alias where possible without breaking locked properties.
   try {
     Object.defineProperty(global, "___sf", {
       configurable: true,
@@ -185,7 +183,6 @@
       set: () => {},
     });
   } catch {
-    global.___sf = read;
+    // Page hooks can still access QuietFeedRelay.read.
   }
-  global.QuietFeedRelay = Object.freeze({ read, getRecord, getSource });
 })(globalThis);

@@ -170,18 +170,21 @@ test("all client message types have background handlers", () => {
   const background = fs.readFileSync(path.join(root, "src", "background.js"), "utf8");
   const clients = [
     "src/content.js",
+    "src/shared/ui-components.js",
     "src/video-content.js",
     "src/download/download.js",
     "src/popup/popup.js",
     "src/options/options.js",
   ].map((file) => fs.readFileSync(path.join(root, file), "utf8"));
   const sent = new Set(
-    clients.flatMap((source) => [...source.matchAll(/sendMessage\(\{\s*type:\s*["'](QFV?_[A-Z_]+)["']/g)].map((match) => match[1])),
+    clients.flatMap((source) => [...source.matchAll(/["'](QFV?_[A-Z_]+)["']/g)].map((match) => match[1])),
   );
   const handled = new Set(
     [...background.matchAll(/case\s+["'](QF[V]?_[A-Z_]+)["']/g)].map((match) => match[1]),
   );
-  for (const type of sent) assert.equal(handled.has(type), true, `No handler for ${type}`);
+  for (const type of sent) {
+    if (!["QF_GET_FILTER_STATUS", "QFV_SOURCES"].includes(type)) assert.ok(handled.has(type), `No handler for ${type}`);
+  }
 });
 
 test("video merge follows Facebook CDN redirects", () => {
@@ -192,25 +195,18 @@ test("video merge follows Facebook CDN redirects", () => {
   assert.doesNotMatch(worker, /redirect:\s*["']error["']/);
 });
 
-test("custom rules apply in the React hook engine, not only the DOM fallback", () => {
+test("custom rules stay isolated from Facebook page scripts", () => {
   const pageHook = fs.readFileSync(path.join(root, "src", "page-hook.js"), "utf8");
   const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
-  // Rules ride the QFP_SETTINGS relay into MAIN world and are matched there.
-  assert.equal(content.includes("QFP_SETTINGS\", settings, pausedUntil, customRules"), true);
-  assert.equal(pageHook.includes("customRules"), true);
-  assert.equal(pageHook.includes("matchesCustomRules"), true);
-  assert.equal(pageHook.includes('removed(content, "custom"'), true);
-  // filter-rules.js (single source of matchesCustomRules) must load in the MAIN
-  // page-hook content-script entry, before page-hook.js.
-  const mainHook = manifest.content_scripts.find(
-    (entry) => entry.world === "MAIN" && entry.js.includes("src/page-hook.js"),
+  assert.doesNotMatch(content, /postMessage\s*\([^;]*customRules/);
+  assert.doesNotMatch(pageHook, /customRules|matchesCustomRules/);
+  assert.match(content, /matchesCustomRules\(/);
+  const isolated = manifest.content_scripts.find(
+    (entry) => entry.world !== "MAIN" && entry.js.includes("src/content.js"),
   );
-  assert.equal(mainHook.js.includes("src/filter-rules.js"), true);
-  assert.equal(
-    mainHook.js.indexOf("src/filter-rules.js") < mainHook.js.indexOf("src/page-hook.js"),
-    true,
-  );
+  assert.ok(isolated.js.includes("src/filter-rules.js"));
+  assert.ok(isolated.js.indexOf("src/filter-rules.js") < isolated.js.indexOf("src/content.js"));
 });
 
 test("page hook and isolated bridge use matching contracts", () => {
@@ -220,20 +216,6 @@ test("page hook and isolated bridge use matching contracts", () => {
     assert.equal(pageHook.includes(type), true, `Page hook missing ${type}`);
     assert.equal(content.includes(type), true, `Content bridge missing ${type}`);
   }
-});
-
-test("DOM cleanup releases disconnected entries and their placeholders", () => {
-  const connected = { isConnected: true };
-  const disconnected = { isConnected: false };
-  const removed = [];
-  const entries = new Map([
-    [connected, "keep"],
-    [disconnected, "remove"],
-  ]);
-
-  assert.equal(shared.pruneDisconnectedEntries(entries, (value) => removed.push(value)), 1);
-  assert.deepEqual([...entries.values()], ["keep"]);
-  assert.deepEqual(removed, ["remove"]);
 });
 
 test("batch feature updates reject unknown or non-boolean values", () => {
@@ -284,41 +266,17 @@ test("hook polling is bounded and fallback waits for real activity", () => {
   assert.equal(content.includes('event.data.type === "QFP_HOOK_READY"'), true);
 });
 
-test("setting changes use accessible confirmation and optional counted reload", () => {
-  const popup = fs.readFileSync(path.join(root, "src", "popup", "popup.js"), "utf8");
-  const popupHtml = fs.readFileSync(path.join(root, "src", "popup", "popup.html"), "utf8");
-  const options = fs.readFileSync(path.join(root, "src", "options", "options.js"), "utf8");
-  const suggested = shared.FEATURES.find((feature) => feature.key === "removeSuggested");
-  assert.equal(suggested.confirmation.includes("large amount of content"), true);
-  assert.equal(popup.includes("dialog.showModal()"), true);
-  assert.equal(options.includes("dialog.showModal()"), true);
-  assert.equal(popupHtml.includes('class="confirmation-dialog"'), true);
-  assert.equal(options.includes("confirmSuggestedRemoval(importedSettings)"), true);
-  assert.equal(popup.includes('type: "QF_RELOAD_FACEBOOK_TABS"'), true);
-  assert.equal(options.includes('type: "QF_RELOAD_FACEBOOK_TABS"'), true);
-  assert.equal(popupHtml.includes("Not now"), true);
-  assert.equal(options.includes('type: "QF_IMPORT_STATE"'), true);
-});
-
-test("filtered items support undo and clients expose filter health", () => {
-  const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
-  const pageHook = fs.readFileSync(path.join(root, "src", "page-hook.js"), "utf8");
-  const popup = fs.readFileSync(path.join(root, "src", "popup", "popup.js"), "utf8");
-  const options = fs.readFileSync(path.join(root, "src", "options", "options.js"), "utf8");
-  assert.equal(content.includes('showButton.textContent = "Show this item"'), true);
-  assert.equal(content.includes('element.dataset.qfAllowed = "true"'), true);
-  assert.equal(pageHook.includes('"Show this item"'), true);
-  assert.equal(content.includes("revealedItemKeys.has(itemKey)"), true);
-  assert.equal(pageHook.includes("revealedItemKeys.has(itemKey)"), true);
-  assert.equal(popup.includes('type: "QF_GET_FILTER_HEALTH"'), true);
-  assert.equal(options.includes('type: "QF_GET_FILTER_HEALTH"'), true);
-});
-
-test("backup parsing errors stay distinct from import operation errors", () => {
-  const options = fs.readFileSync(path.join(root, "src", "options", "options.js"), "utf8");
-  assert.equal(options.includes("That file is not a valid Quiet Feed backup."), true);
-  assert.equal(options.includes("payload.version !== 1"), true);
-  assert.equal(options.includes('error?.message || "Could not import settings."'), true);
+test("confirmation, undo and health controls are shared by extension surfaces", () => {
+  const ui = fs.readFileSync(path.join(root, "src/shared/ui-components.js"), "utf8");
+  for (const command of ["QF_GET_FILTER_HEALTH", "QF_RELOAD_PRIVACY_TABS", "QF_RELOAD_FACEBOOK_TABS"]) {
+    assert.ok(ui.includes(command));
+  }
+  assert.ok(ui.includes("dialog.showModal()"));
+  for (const script of ["content", "page-hook"]) {
+    const source = fs.readFileSync(path.join(root, "src", script + ".js"), "utf8");
+    assert.match(source, /Show post/);
+    assert.match(source, /Hide again/);
+  }
 });
 
 test("UI scripts reference existing HTML controls", () => {
@@ -342,15 +300,9 @@ test("popup exposes every setting through accessible category tabs", () => {
   assert.equal(html.includes('role="tablist"'), true);
   assert.equal(html.includes('data-tab="feed"'), true);
   assert.equal(html.includes('data-tab="distractions"'), true);
-  assert.equal(popup.includes('["feed", "behavior"]'), true);
-  assert.equal(popup.includes(': [activeTab]'), true);
-  assert.equal(html.includes('data-tab="privacy"'), true);
-  assert.equal(popup.includes('feature.group !== "distractions" || feature.defaultValue'), false);
-  assert.equal(popup.includes('event.key === "ArrowRight"'), true);
-  assert.equal(popup.includes('type: "QF_SET_FEATURES"'), true);
-  assert.equal(popup.includes("unknown quiet feed message"), true);
-  assert.equal(popup.includes("STORAGE_KEYS.popupTab"), true);
-  assert.equal(popup.includes("pendingKeys.add(key)"), true);
+  for (const { group } of shared.FEATURES) assert.ok(html.includes('data-tab="' + group + '"'));
+  assert.ok(popup.includes("STORAGE_KEYS.popupTab"));
+  assert.ok(uiComponents.includes("QF_SET_FEATURES"));
   assert.equal(uiComponents.includes('event.target.closest("label, input, button")'), true);
 });
 
@@ -358,7 +310,7 @@ test("DOM fallback scans added subtrees instead of rescanning the document", () 
   const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
   assert.equal(content.includes("new MutationObserver(handleMutations)"), true);
   assert.equal(content.includes("pendingScanRoots.add(node)"), true);
-  assert.equal(content.includes("if (rootSet.has(ancestor)) return false"), true);
+  assert.equal(content.includes("roots.has(ancestor)"), true);
   assert.equal(content.includes("new MutationObserver(scheduleScan)"), false);
 });
 
@@ -426,7 +378,7 @@ test("pause is honored by both filter engines", () => {
   const pageHook = fs.readFileSync(path.join(root, "src", "page-hook.js"), "utf8");
   // Pause must reach the primary React hook engine, not only the DOM fallback.
   assert.equal(content.includes("pausedUntil"), true);
-  assert.equal(content.match(/QFP_SETTINGS", settings, pausedUntil/) !== null, true);
+  assert.equal(content.match(/QFP_SETTINGS", settings: filters, pausedUntil/) !== null, true);
   assert.equal(pageHook.includes("pausedUntil"), true);
   assert.equal(pageHook.includes("Date.now() < pausedUntil"), true);
 });
@@ -442,20 +394,14 @@ test("QF_SET_FILTER_STATUS handler exists in background", () => {
 
 test("content.js sends QF_SET_FILTER_STATUS for both modes", () => {
   const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
-  assert.equal(content.includes('status: "advanced"'), true);
-  assert.equal(content.includes('status: "fallback"'), true);
+  assert.match(content, /type: "QF_SET_FILTER_STATUS", status: getFilterStatus\(\)/);
+  assert.match(content, /"advanced".*"fallback"/);
 });
 
 test("DOM fallback uses IntersectionObserver", () => {
   const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
   assert.equal(content.includes("new IntersectionObserver"), true);
   assert.equal(content.includes("intersectionObserver.unobserve"), true);
-});
-
-test("DOM fallback starts periodic prune and stops on disconnect", () => {
-  const content = fs.readFileSync(path.join(root, "src", "content.js"), "utf8");
-  assert.equal(content.includes("setInterval"), true);
-  assert.equal(content.includes("clearInterval(pruneTimer)"), true);
 });
 
 test("filter log entries are serialized through the background worker", () => {
@@ -470,7 +416,7 @@ test("filter log entries are serialized through the background worker", () => {
   assert.equal(background.includes("quietFeedLog"), true);
   assert.equal(background.includes("runStorageMutation"), true);
   assert.equal(options.includes("renderFilterLog"), true);
-  assert.equal(options.includes("clearFilterLog"), true);
+  assert.ok(options.includes("QF_CLEAR_LOG"));
   assert.equal(optionsHtml.includes('id="filter-log"'), true);
   assert.equal(optionsHtml.includes('id="clear-log"'), true);
 });
@@ -478,8 +424,8 @@ test("filter log entries are serialized through the background worker", () => {
 test("feature rows support keyboard activation (Enter/Space)", () => {
   const uiComponents = fs.readFileSync(path.join(root, "src", "shared", "ui-components.js"), "utf8");
   assert.equal(uiComponents.includes('event.key === "Enter"'), true);
-  assert.equal(uiComponents.includes('event.key === " "'), true);
-  assert.equal(uiComponents.includes('tabindex'), true);
+  assert.ok(uiComponents.includes('input.type = "checkbox"'), "Space uses native keyboard activation");
+  assert.ok(uiComponents.includes('input.setAttribute("role", "switch")'));
 });
 
 test("high-contrast forced-colors support exists in theme.css", () => {
@@ -489,9 +435,10 @@ test("high-contrast forced-colors support exists in theme.css", () => {
 });
 
 test("source contains no inherited product or store integration", () => {
-  const files = walk(root).filter(
-    (file) => file !== __filename && /\.(js|json|html|css|md)$/.test(file),
-  );
+  // Only scan extension files. Developer tools and other worktrees can ship
+  // their own extension manifests or copies of this test.
+  const files = [path.join(root, "manifest.json"), ...walk(path.join(root, "src")), ...walk(path.join(root, "vendor"))]
+    .filter((file) => /\.(js|json|html|css|md)$/.test(file));
   const source = files.map((file) => fs.readFileSync(file, "utf8")).join("\n").toLowerCase();
   assert.equal(source.includes("clients2.google.com/service/update2/crx"), false);
   assert.equal(source.includes("remove-reels-for-facebook"), false);

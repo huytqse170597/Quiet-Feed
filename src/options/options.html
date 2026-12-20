@@ -3,109 +3,118 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Quiet Feed Settings</title>
+    <title>Quiet Feed settings</title>
+    <link rel="icon" href="../../icons/icon-32.png">
     <link rel="stylesheet" href="../shared/theme.css">
     <link rel="stylesheet" href="options.css">
   </head>
   <body>
     <header class="header">
       <div class="header__inner">
-        <img src="../../icons/icon-48.png" alt="">
-        <div><strong>Quiet Feed</strong><span id="version"></span></div>
-        <div id="theme-toggle-mount" style="margin-left:auto"></div>
+        <img class="header__icon" src="../../icons/icon-48.png" alt="">
+      <div class="header__copy">
+        <strong>Quiet Feed</strong>
+        <div id="filter-health" class="filter-health" data-status="waiting" role="status">
+          <span class="filter-health__dot" aria-hidden="true"></span>
+          <span id="filter-health-label">Checking status…</span>
+          <button id="health-reload" type="button" hidden>Reload</button>
+        </div>
+      </div>
+        <button id="pause-filters" class="button" type="button" disabled title="Pause feed filters only">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h3v12H4zm5 0h3v12H9z"/><path d="M4 2v12l10-6z"/></svg>
+        <span>Pause 5 min</span>
+      </button>
       </div>
     </header>
-
     <main class="layout">
-      <section class="hero">
-        <div class="hero__copy">
-        <span class="eyebrow">Settings</span>
-        <h1>Quiet Feed</h1>
-        <p>Every setting stays on this device. No accounts, no servers.</p>
-        <div class="filter-health" id="filter-health" data-status="waiting" role="status" aria-live="polite">
-          <span class="filter-health__dot" aria-hidden="true"></span>
-          <span id="filter-health-label">Checking filter status…</span>
-          <button class="filter-health__action" id="health-reload" type="button" hidden>Reload Facebook</button>
-        </div>
-        </div>
-      </section>
-
-      <div class="reload-alert panel" id="reload-alert" role="status" hidden>
-        <span id="reload-copy"><strong>Setting changed.</strong></span>
-        <div class="reload-alert__actions">
-          <button class="button button--text" id="dismiss-reload" type="button">Not now</button>
-          <button class="button button--primary" id="reload-facebook" type="button">Reload Facebook</button>
-        </div>
+      <aside>
+        <h1>Settings</h1>
+        <nav aria-label="Settings sections">
+          <a href="#feed">Feed content</a>
+          <a href="#distractions">Distractions</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#tools">Tools &amp; appearance</a>
+          <a href="#custom">Custom filters</a>
+          <a href="#activity">Activity</a>
+          <a href="#data">Backup &amp; reset</a>
+        </nav>
+        <p>Quiet Feed <span id="version"></span></p>
+      </aside>
+      <div class="sections">
+        <section class="panel section summary" aria-labelledby="stats-heading">
+          <div class="section__header">
+            <h2 id="stats-heading"><span id="stat-total">0</span> items hidden</h2>
+            <button class="button button--text" id="reset-stats" type="button">Reset counters</button>
+          </div>
+          <div class="stats" aria-label="Items hidden by type">
+        <div class="stat"><span>Reels</span><strong id="stat-reels">0</strong></div>
+        <div class="stat"><span>Suggested</span><strong id="stat-suggested">0</strong></div>
+        <div class="stat"><span>Sponsored</span><strong id="stat-sponsored">0</strong></div>
+        <div class="stat"><span>Custom</span><strong id="stat-custom">0</strong></div>
       </div>
-
-      <section class="panel section" aria-labelledby="stats-heading">
-        <div class="section__header">
-          <div><span class="eyebrow">Activity</span><h2 id="stats-heading">Blocked content</h2></div>
-          <button class="button" id="reset-stats" type="button">Reset counters</button>
-        </div>
-        <div class="stats">
-          <div><span>Reels</span><strong id="stat-reels">0</strong></div>
-          <div><span>Suggested</span><strong id="stat-suggested">0</strong></div>
-          <div><span>Sponsored</span><strong id="stat-sponsored">0</strong></div>
-          <div><span>Custom</span><strong id="stat-custom">0</strong></div>
-        </div>
-      </section>
-
-      <section class="panel section" aria-labelledby="feed-heading">
-        <div class="section__header"><div><span class="eyebrow">Filters</span><h2 id="feed-heading">Feed content</h2></div></div>
-        <div class="feature-list" id="feed-features"></div>
-      </section>
-
-      <section class="panel section" aria-labelledby="distractions-heading">
-        <div class="section__header"><div><span class="eyebrow">Filters</span><h2 id="distractions-heading">Distractions</h2></div></div>
-        <div class="feature-list" id="distraction-features"></div>
-      </section>
-
-      <section class="panel section" aria-labelledby="privacy-heading">
-        <div class="section__header"><div><span class="eyebrow">Facebook and Messenger</span><h2 id="privacy-heading">Privacy</h2></div></div>
-        <p class="section__description">Best effort for recognized activity requests. Reload open tabs after enabling. Encrypted chats may not be covered, and previously sent activity cannot be undone.</p>
-        <button class="button" id="reload-privacy" type="button">Reload Facebook and Messenger</button>
-        <div class="feature-list" id="privacy-features"></div>
-      </section>
-
-      <section class="panel section" aria-labelledby="custom-heading">
-        <div class="section__header"><div><span class="eyebrow">Advanced</span><h2 id="custom-heading">Custom filters</h2></div></div>
-        <p class="section__description">Hide posts containing specific words or regex patterns.</p>
-        <div class="custom-rules" id="custom-rules-list"></div>
-        <form class="custom-rules__form" id="add-rule-form">
-          <input type="text" id="new-rule-input" placeholder="Keyword or /regex/" required>
-          <button class="button button--primary" type="submit">Add rule</button>
-        </form>
-      </section>
-
-      <section class="panel section" aria-labelledby="data-heading">
-        <div class="section__header"><div><span class="eyebrow">Local data</span><h2 id="data-heading">Backup and reset</h2></div></div>
-        <div class="actions">
-          <button class="button" id="export-settings" type="button">Export settings</button>
-          <label class="button file-button">Import settings<input id="import-settings" type="file" accept="application/json"></label>
-          <button class="button" id="reset-settings" type="button">Restore defaults</button>
-        </div>
-      </section>
-
-      <section class="panel section" aria-labelledby="log-heading">
-        <div class="section__header">
-          <div><span class="eyebrow">Activity</span><h2 id="log-heading">Filter log</h2></div>
-          <button class="button" id="clear-log" type="button">Clear log</button>
-        </div>
-        <p class="section__description">Last 100 items filtered during this session. Stored locally only.</p>
-        <div class="filter-log" id="filter-log" role="log" aria-live="polite" aria-label="Filter log"></div>
-      </section>
+        </section>
+        <section class="panel section" id="feed" aria-labelledby="feed-heading">
+          <h2 id="feed-heading">Feed content</h2>
+          <div class="feature-list" id="feed-features"></div>
+        </section>
+        <section class="panel section" id="distractions" aria-labelledby="distractions-heading">
+          <h2 id="distractions-heading">Distractions</h2>
+          <div class="feature-list" id="distraction-features"></div>
+        </section>
+        <section class="panel section" id="privacy" aria-labelledby="privacy-heading">
+          <h2 id="privacy-heading">Privacy</h2>
+          <p>These settings stay active when you pause feed filters. They can’t undo activity that Facebook has already received.</p>
+          <div class="feature-list" id="privacy-features"></div>
+          <button class="button" id="reload-privacy" type="button">Reload Facebook and Messenger</button>
+        </section>
+        <section class="panel section" id="tools" aria-labelledby="tools-heading">
+          <h2 id="tools-heading">Tools &amp; appearance</h2>
+          <div class="feature-list" id="behavior-features"></div>
+          <div class="appearance">
+            <div><strong>Theme</strong><p>Choosing a theme also updates your Facebook appearance when supported.</p></div>
+            <div id="theme-toggle-mount"></div>
+          </div>
+        </section>
+        <section class="panel section" id="custom" aria-labelledby="custom-heading">
+          <h2 id="custom-heading">Custom filters</h2>
+          <p id="rule-help">Hide posts matching a keyword or a simple expression like <code>/giveaway|raffle/</code>. Matching ignores case.</p>
+          <form class="custom-rules__form" id="add-rule-form">
+            <input type="text" id="new-rule-input" aria-label="New filter" aria-describedby="rule-help rule-error" placeholder="Keyword or /regex/" required maxlength="258" autocomplete="off">
+            <button class="button button--primary" type="submit">Add rule</button>
+          </form>
+          <p id="rule-error" role="alert" hidden></p>
+          <p class="rule-warning" role="status" hidden></p>
+          <div class="custom-rules" id="custom-rules-list"></div>
+        </section>
+        <section class="panel section" id="activity" aria-labelledby="log-heading">
+          <div class="section__header">
+            <h2 id="log-heading">Activity</h2>
+            <button class="button button--text" id="clear-log" type="button">Clear log</button>
+          </div>
+          <p>The latest 100 matches stay on this device and can include names, text and links.</p>
+          <div class="filter-log" id="filter-log" role="log" aria-live="off" aria-label="Filter log"></div>
+        </section>
+        <section class="panel section" id="data" aria-labelledby="data-heading">
+          <h2 id="data-heading">Backup &amp; reset</h2>
+          <p>Backups include switches, counters and custom filters. Activity history stays private.</p>
+          <p class="rule-warning" id="export-warning" hidden></p>
+          <div class="actions">
+            <button class="button" id="export-settings" type="button" aria-describedby="export-warning">Export settings</button>
+            <label class="button file-button">Import settings<input id="import-settings" type="file" accept="application/json,.json"></label>
+            <button class="button button--text" id="reset-settings" type="button">Restore defaults</button>
+          </div>
+        </section>
+      </div>
     </main>
-
-    <div class="toast" id="toast" role="status" hidden></div>
-    <dialog class="confirmation-dialog" id="suggested-confirm">
+    <div id="toast" class="toast" role="status" hidden></div>
+    <dialog class="confirmation-dialog" id="suggested-confirm" aria-labelledby="confirm-title" aria-describedby="confirm-copy">
       <div class="confirmation-dialog__body">
-        <h2>Remove suggested content?</h2>
-        <p id="suggested-confirm-copy"></p>
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-copy"></p>
       </div>
       <form class="confirmation-dialog__actions" method="dialog">
         <button class="button" value="cancel" autofocus>Cancel</button>
-        <button class="button button--primary" value="confirm">Enable filter</button>
+        <button class="button button--primary" value="confirm">Confirm</button>
       </form>
     </dialog>
     <script src="../shared/features.js"></script>

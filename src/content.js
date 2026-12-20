@@ -1,736 +1,561 @@
 (function startQuietFeedContentScript() {
   "use strict";
 
-  const { STORAGE_KEYS, mergeSettings, pruneDisconnectedEntries, sanitizeLogEntries } = QuietFeed;
-  const { PHRASES, includesPhrase, classifyFeedUnit, matchesCustomRules, isSponsoredLabel } = QuietFeedRules;
+  const { STORAGE_KEYS, mergeSettings, sanitizeLogEntries, sanitizeCustomRules, isFacebookUrl } = QuietFeed;
+  const { PHRASES, normalizeText, includesPhrase, classifyFeedUnit, matchesCustomRules, isSponsoredLabel } = QuietFeedRules;
+  const ARTICLE = 'article, [role="article"]';
+  const UNIT = ARTICLE + ', .CometFeedUnit, [data-pagelet*="FeedUnit"], [aria-posinset]';
+  const REEL_LINK = 'a:is([href*="/reel/"], [href*="/reels/"])';
+  const GRID_REEL = '[role="grid"] [role="gridcell"] ' + REEL_LINK;
+  const REEL_HEADINGS = new Set(PHRASES.reels.map(normalizeText));
+  const HIDDEN = '.qf-hidden, [data-qf-filtered], [data-qf-removed][hidden]';
+  const MESSAGE = '[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]';
+  const AUTHOR = '[data-ad-rendering-role="profile_name"]';
+  const EXCLUDED = 'nav, [role="navigation"], [role="dialog"], [role="menu"], [role="listbox"], [role="comment"], [contenteditable="true"], [data-qf-removed], [data-qf-placeholder], [data-qf-video-control], #qf-indicator';
+  const RAIL = '#right_rail_container, [data-pagelet*="RightRail"], [role="complementary"]';
+  const STORIES = '[aria-label="Stories"], [aria-label="Tin"], [data-pagelet*="StoriesTray"]';
+  const TOAST = '[data-pagelet*="Toast"] [role="status"], [data-pagelet*="Toast"][role="status"]';
+  const POST_LINK = 'a[href*="/posts/"], a[href*="story_fbid="], a[href*="/permalink/"], a[href*="/videos/"], a[href*="/reel/"]';
+  const LABELS = {
+    sponsored: "Sponsored post hidden", suggested: "Suggested post hidden",
+    reels: "Reel hidden", custom: "Hidden by a rule", other: "Hidden by Quiet Feed",
+  };
 
-  const FEED_UNIT_SELECTOR = [
-    '[role="article"]',
-    'article',
-    '[data-pagelet^="FeedUnit"]',
-    '[data-pagelet*="FeedUnit"]',
-  ].join(",");
-  const STORIES_SELECTOR = '[aria-label="Stories"], [aria-label="Tin"], [data-pagelet*="Stories"]';
-  const RIGHT_RAIL_SELECTOR = '[data-pagelet*="RightRail"], [role="complementary"]';
-  const NOTIFICATION_SELECTOR =
-    '[role="status"], [data-pagelet*="Toast"], [data-visualcompletion="ignore-dynamic"] [role="alert"]';
-  const POST_LINK_SELECTOR =
-    'a[href*="/posts/"], a[href*="story_fbid="], a[href*="/reel/"], a[href*="/videos/"]';
-  const POST_AUTHOR_SELECTOR = 'h2 a[role="link"], h3 a[role="link"], strong a[role="link"]';
-
+  // Keep one record per Facebook node, including while the user has revealed it.
   const hiddenElements = new Map();
-  const countedElements = new WeakSet();
+  const countedElements = new WeakMap();
+  const retriedLabels = new WeakMap();
   const revealedItemKeys = new Set();
   const pendingScanRoots = new Set();
-  const pendingCounts = { reels: 0, suggested: 0, sponsored: 0, custom: 0 };
+  const pendingCounts = { ...QuietFeed.DEFAULT_STATS };
   const pendingLogEntries = [];
-  let settings = null;
+  let settings;
   let customRules = [];
-  let scanTimer = null;
-  let countTimer = null;
-  let fallbackTimer = null;
-  let pruneTimer = null;
-  let intersectionObserver = null;
-  let observer = null;
-  let storiesObserver = null;
-  let storiesCheckTimer = null;
-  let sponsoredObserver = null;
-  let sponsoredCheckTimer = null;
-  const pendingSponsoredRoots = new Set();
+  let pausedUntil = 0;
+  let pauseTimer, scanTimer, countTimer, indicatorEl;
   let hookActive = false;
   let fallbackActive = false;
-  let debugMode = false;
-  let pausedUntil = 0;
-  let indicatorEl = null;
+  let pathname = location.pathname;
+  let retries = 0;
+  const observer = new MutationObserver(handleMutations);
+  const intersectionObserver = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      intersectionObserver.unobserve(target);
+      if (target.isConnected && !isPaused() && settings) processFeedUnit(target);
+    }
+  }, { rootMargin: "400px" });
 
-  injectStyle();
   window.addEventListener("message", receivePageMessage);
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type !== "QF_GET_FILTER_STATUS") return false;
-    sendResponse({ status: getFilterStatus() });
-    return false;
-  });
-  initialize().catch((error) => console.error("Quiet Feed failed to start", error));
+  // Facebook can auto-play a hidden player again after it hydrates.
+  document.addEventListener("play", ({ target }) => {
+    if (target instanceof HTMLVideoElement && target.closest(HIDDEN)) target.pause();
+  }, true);
 
-  function getFilterStatus() {
-    return hookActive ? "advanced" : fallbackActive ? "fallback" : "waiting";
+  function pauseVideos(root) {
+    for (const video of root.querySelectorAll("video")) {
+      if (!video.paused) video.pause();
+    }
   }
 
-  async function initialize() {
-    const stored = await chrome.storage.local.get([STORAGE_KEYS.settings, "quietFeedDebug", "quietFeedCustomRules", "quietFeedPausedUntil"]);
-    settings = mergeSettings(stored[STORAGE_KEYS.settings]);
-    debugMode = stored.quietFeedDebug === true;
-    customRules = Array.isArray(stored.quietFeedCustomRules) ? stored.quietFeedCustomRules : [];
-    pausedUntil = Number(stored.quietFeedPausedUntil) || 0;
-    loadRevealedKeys();
-    postSettingsToPage();
-    updateIndicator();
-    fallbackTimer = setTimeout(startDomFallback, 4000);
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "QF_GET_FILTER_STATUS") sendResponse({ status: getFilterStatus() });
+    return false;
+  });
 
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== "local") return;
-      if (changes[STORAGE_KEYS.settings]) {
-        settings = mergeSettings(changes[STORAGE_KEYS.settings].newValue);
-        postSettingsToPage();
-        updateIndicator();
-      }
-      if (changes.quietFeedCustomRules) {
-        customRules = Array.isArray(changes.quietFeedCustomRules.newValue) ? changes.quietFeedCustomRules.newValue : [];
-        postSettingsToPage();
-      }
-      if (changes.quietFeedPausedUntil) {
-        pausedUntil = Number(changes.quietFeedPausedUntil.newValue) || 0;
-        postSettingsToPage();
-      }
-      if (changes[STORAGE_KEYS.settings] || changes.quietFeedCustomRules || changes.quietFeedPausedUntil) {
-        if (fallbackActive) {
-          restoreAll();
-          scheduleFullScan();
-        } else if (hookActive) {
-          restoreAll();
-          ensureStoriesHidden();
-          ensureSponsoredHidden();
-        }
-      }
+  const initialChanges = {};
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (!settings) {
+      for (const [key, change] of Object.entries(changes)) initialChanges[key] = change.newValue;
+      return;
+    }
+    if (changes[STORAGE_KEYS.settings]) settings = mergeSettings(changes[STORAGE_KEYS.settings].newValue);
+    if (changes.quietFeedCustomRules) customRules = sanitizeCustomRules(changes.quietFeedCustomRules.newValue);
+    if (changes.quietFeedPausedUntil) pausedUntil = validPause(changes.quietFeedPausedUntil.newValue);
+    if (changes[STORAGE_KEYS.settings] || changes.quietFeedCustomRules || changes.quietFeedPausedUntil) refresh();
+  });
+
+  async function initialize() {
+    const [stored, session] = await Promise.all([
+      chrome.storage.local.get([STORAGE_KEYS.settings, "quietFeedCustomRules", "quietFeedPausedUntil"]),
+      chrome.runtime.sendMessage({ type: "QF_GET_REVEALED" }).catch(() => null),
+    ]);
+    Object.assign(stored, initialChanges);
+    settings = mergeSettings(stored[STORAGE_KEYS.settings]);
+    customRules = sanitizeCustomRules(stored.quietFeedCustomRules);
+    pausedUntil = validPause(stored.quietFeedPausedUntil);
+    if (Array.isArray(session?.keys)) session.keys.slice(-500).forEach((key) => revealedItemKeys.add(key));
+    observe();
+    refresh();
+    setTimeout(() => {
+      if (hookActive) return;
+      fallbackActive = true;
+      reportStatus();
+    }, 4000);
+  }
+  initialize().catch((error) => console.warn("Quiet Feed could not load preferences. Reload this tab.", error));
+
+  function observe() {
+    observer.observe(document, {
+      subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ["role", "aria-label", "aria-labelledby", "aria-posinset", "data-pagelet",
+        "data-ad-rendering-role", "aria-busy", "href", "data-qf-removed", "hidden"],
     });
   }
 
+  function validPause(value) {
+    return Number.isSafeInteger(value) && value > Date.now() ? value : 0;
+  }
+  function isPaused() { return Date.now() < pausedUntil; }
+
+  function refresh() {
+    clearTimeout(pauseTimer);
+    if (isPaused()) {
+      pauseTimer = setTimeout(refresh, Math.min(pausedUntil - Date.now(), 2147483647));
+    } else {
+      pausedUntil = 0;
+    }
+    postSettingsToPage();
+    reportStatus();
+    intersectionObserver.disconnect();
+    for (const element of hiddenElements.keys()) restore(element);
+    pendingScanRoots.clear();
+    clearTimeout(scanTimer);
+    scanTimer = null;
+    if (!isPaused()) scheduleScan(document);
+  }
+
+  function checkNavigation() {
+    if (!settings) return;
+    if (pathname !== location.pathname || (pausedUntil && !isPaused())) {
+      pathname = location.pathname;
+      refresh();
+    }
+  }
+  window.addEventListener("popstate", checkNavigation);
+  window.navigation?.addEventListener("currententrychange", checkNavigation);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushCounts();
+    else checkNavigation();
+  });
+  window.addEventListener("pagehide", () => {
+    observer.disconnect();
+    intersectionObserver.disconnect();
+    clearTimeout(scanTimer);
+    scanTimer = null;
+    pendingScanRoots.clear();
+    flushCounts();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && settings) { observe(); refresh(); }
+  });
+
   function receivePageMessage(event) {
-    if (event.source !== window || event.data?.source !== "quiet-feed-page") return;
-
-    if (event.data.type === "QFP_HOOK_READY") {
-      postSettingsToPage();
-      return;
-    }
-
-    if (event.data.type === "QFP_HOOK_ACTIVE") {
+    if (event.source !== window || event.origin !== location.origin || event.data?.source !== "quiet-feed-page") return;
+    if (event.data.type === "QFP_HOOK_READY") postSettingsToPage();
+    if (event.data.type === "QFP_HOOK_ACTIVE" && !hookActive) {
       hookActive = true;
-      clearTimeout(fallbackTimer);
-      stopDomFallback();
-      startStoriesSafetyNet();
-      startSponsoredSafetyNet();
-      updateIndicator();
-      try { chrome.runtime.sendMessage({ type: "QF_SET_FILTER_STATUS", status: "advanced" }).catch(() => {}); } catch (_) {}
-      return;
+      reportStatus();
     }
-
-    if (event.data.type === "QFP_COUNTS") {
-      const delta = sanitizeDelta(event.data.delta);
-      const entries = sanitizeLogEntries(event.data.entries);
-      if (Object.values(delta).some(Boolean) || entries.length > 0) {
-        try {
-          chrome.runtime
-            .sendMessage({ type: "QF_INCREMENT_STATS", delta, entries })
-            .catch((error) => console.debug("Quiet Feed counter bridge failed", error));
-        } catch (_) {}
+    if (event.data.type === "QFP_COUNTS" && settings) {
+      for (const key of ["reels", "suggested", "sponsored"]) {
+        const count = event.data.delta?.[key];
+        if (Number.isSafeInteger(count) && count > 0 && count <= 1000) pendingCounts[key] += count;
       }
+      appendFilterLog(sanitizeLogEntries(event.data.entries));
+      scheduleCountFlush();
     }
   }
 
   function postSettingsToPage() {
     if (!settings) return;
-    window.postMessage(
-      { source: "quiet-feed-extension", type: "QFP_SETTINGS", settings, pausedUntil, customRules },
-      location.origin,
-    );
+    const filters = Object.fromEntries(QuietFeed.FEATURES
+      .filter(({ group, key }) => group === "feed" || group === "distractions" || key === "cleanMode")
+      .map(({ key }) => [key, settings[key]]));
+    window.postMessage({ source: "quiet-feed-extension", type: "QFP_SETTINGS", settings: filters, pausedUntil }, location.origin);
   }
 
-  function sanitizeDelta(value) {
-    return Object.fromEntries(
-      Object.keys(pendingCounts).map((key) => {
-        const count = Number(value?.[key]);
-        return [key, Number.isFinite(count) && count > 0 ? Math.floor(count) : 0];
-      }),
-    );
+  function getFilterStatus() {
+    return isPaused() ? "paused" : hookActive ? "advanced" : fallbackActive ? "fallback" : "waiting";
   }
-
-  function startDomFallback() {
-    if (hookActive || fallbackActive) return;
-    fallbackActive = true;
+  function reportStatus() {
     updateIndicator();
-    intersectionObserver = new IntersectionObserver((entries) => {
-      if (isPaused()) return;
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        intersectionObserver.unobserve(entry.target);
-        processFeedUnit(entry.target);
-      });
-    }, { rootMargin: "200px" });
-    scanDocument();
-    observer = new MutationObserver(handleMutations);
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["role", "aria-label", "data-pagelet"],
-      characterData: true,
-    });
-    pruneTimer = setInterval(() => {
-      pruneDisconnectedEntries(hiddenElements, (placeholder) => placeholder?.remove());
-    }, 30000);
-    showFallbackToast();
-    try { chrome.runtime.sendMessage({ type: "QF_SET_FILTER_STATUS", status: "fallback" }).catch(() => {}); } catch (_) {}
-    console.info("Quiet Feed: Facebook hooks unavailable; using DOM fallback filters.");
-  }
-
-  // The React hook engine only intercepts a component on its render calls; a
-  // widget that renders once near the top of the page (the stories tray) can
-  // render before the hook is wired up and never get a second chance. This
-  // small always-on watcher backstops that race with a plain DOM hide, same
-  // as the fallback engine would do, but running alongside the hook engine
-  // instead of only when the hook engine is absent.
-  function startStoriesSafetyNet() {
-    if (storiesObserver) return;
-    ensureStoriesHidden();
-    storiesObserver = new MutationObserver(() => {
-      if (storiesCheckTimer) return;
-      storiesCheckTimer = setTimeout(() => {
-        storiesCheckTimer = null;
-        ensureStoriesHidden();
-      }, 220);
-    });
-    storiesObserver.observe(document.documentElement, { childList: true, subtree: true });
-  }
-
-  function ensureStoriesHidden() {
-    if (!settings?.removeStories || isPaused()) return;
-    processStories(document);
-  }
-
-  // Facebook occasionally ships ad widgets that the React hook does not see
-  // (the home right rail is one example). This always-on label watcher hides
-  // the card that owns an exact "Sponsored" / "Được tài trợ" label without
-  // treating the word as a match when it only appears in post body text.
-  function startSponsoredSafetyNet() {
-    if (sponsoredObserver) return;
-    ensureSponsoredHidden();
-    sponsoredObserver = new MutationObserver((records) => {
-      if (!settings?.removeSponsored || isPaused()) return;
-      for (const record of records) {
-        if (record.type === "characterData") {
-          if (record.target.parentElement) pendingSponsoredRoots.add(record.target.parentElement);
-          continue;
-        }
-        record.addedNodes.forEach((node) => {
-          if (node instanceof HTMLElement && !node.closest("#qf-indicator, #qf-fallback-toast")) {
-            pendingSponsoredRoots.add(node);
-          }
-        });
-      }
-      if (!pendingSponsoredRoots.size || sponsoredCheckTimer) return;
-      sponsoredCheckTimer = setTimeout(() => {
-        sponsoredCheckTimer = null;
-        ensureSponsoredHidden();
-      }, 250);
-    });
-    sponsoredObserver.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
-  }
-
-  function ensureSponsoredHidden() {
-    if (!settings?.removeSponsored || isPaused() || !document.body) {
-      pendingSponsoredRoots.clear();
-      return;
-    }
-    const roots = pendingSponsoredRoots.size ? [...pendingSponsoredRoots] : [document];
-    pendingSponsoredRoots.clear();
-    roots.forEach(processSponsoredLabels);
-  }
-
-  function processSponsoredLabels(root) {
-    if (!settings?.removeSponsored || isPaused()) return;
-    selectWithin(root, "span, a").forEach((element) => {
-      if (
-        !(element instanceof HTMLElement) ||
-        element.firstElementChild ||
-        element.closest("[data-qf-placeholder], .qf-hidden, [data-qf-removed], #qf-indicator, #qf-fallback-toast") ||
-        !isSponsoredLabel(element.textContent)
-      ) {
-        return;
-      }
-      const container = sponsoredContainer(element);
-      if (!container || hiddenElements.has(container)) return;
-      // The React side has already counted and hidden this side-rail ad;
-      // the stylesheet collapses its surrounding section.
-      if (container.querySelector(".qf-hidden-side-ad")) return;
-      if (!isSponsoredHeader(element, container)) return;
-      // When the hook engine is active it owns stats for feed posts, so a
-      // safety-net hide must not double-count the same ad.
-      hideElement(container, hookActive ? null : "sponsored");
-    });
-  }
-
-  function sponsoredContainer(label) {
-    const article = label.closest('[role="article"], article');
-    if (article) return article;
-    const feedUnit = label.closest('.CometFeedUnit, [data-pagelet*="FeedUnit"]');
-    if (feedUnit) return feedUnit;
-    const rail = label.closest('#right_rail_container, [role="complementary"]');
-    if (rail) {
-      const section = label.closest("section");
-      if (section && rail.contains(section)) return section;
-      let node = label;
-      while (node && node.parentElement !== rail) node = node.parentElement;
-      return node && node !== rail ? node : null;
-    }
-    const feed = label.closest('[role="feed"]');
-    if (feed) {
-      let node = label;
-      while (node && node.parentElement !== feed) node = node.parentElement;
-      return node && node !== feed ? node : null;
-    }
-    return label.closest("section");
-  }
-
-  function isSponsoredHeader(label, container) {
-    const labelRect = label.getBoundingClientRect();
-    const containerRect = container.getBoundingClientRect();
-    const nearTop = containerRect.height <= 0 || labelRect.height <= 0 ||
-      labelRect.top <= containerRect.top + containerRect.height * 0.45;
-    if (!nearTop) return false;
-    if (label.closest('a, h1, h2, h3, h4, h5, h6, [role="heading"], [data-ad-rendering-role]')) {
-      return true;
-    }
-    // A right-rail card may use a plain span; the top-of-card check above is
-    // the meaningful signal there.
-    return Boolean(label.closest('#right_rail_container, [role="complementary"]'));
-  }
-
-  function stopDomFallback() {
-    if (!fallbackActive) return;
-    fallbackActive = false;
-    observer?.disconnect();
-    observer = null;
-    intersectionObserver?.disconnect();
-    intersectionObserver = null;
-    clearTimeout(scanTimer);
-    scanTimer = null;
-    clearInterval(pruneTimer);
-    pruneTimer = null;
-    pendingScanRoots.clear();
-    restoreAll();
-  }
-
-  function handleMutations(records) {
-    if (settings?.showIndicator && !indicatorEl?.isConnected) updateIndicator();
-    records.forEach((record) => {
-      record.addedNodes.forEach((node) => {
-        if (node instanceof HTMLElement && !node.closest("[data-qf-placeholder], [data-qf-video-control], #qf-indicator, #qf-fallback-toast")) pendingScanRoots.add(node);
-      });
-      if (record.type === "attributes" && record.target instanceof HTMLElement) {
-        pendingScanRoots.add(record.target);
-      }
-      if (record.type === "characterData" && record.target.parentElement) {
-        pendingScanRoots.add(record.target.parentElement);
-      }
-    });
-    if (pendingScanRoots.size === 0) return;
-    if (scanTimer) return;
-    scanTimer = setTimeout(scanPendingNodes, 220);
-  }
-
-  function scheduleFullScan() {
-    pendingScanRoots.clear();
-    clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanDocument, 220);
-  }
-
-  function scanDocument() {
-    scanTimer = null;
-    if (!fallbackActive || !settings || !document.body) return;
-    pruneDisconnectedEntries(hiddenElements, (placeholder) => placeholder?.remove());
-    scanRoot(document);
-  }
-
-  function scanPendingNodes() {
-    scanTimer = null;
-    if (!fallbackActive || !settings || !document.body) return;
-    const roots = [...pendingScanRoots];
-    pendingScanRoots.clear();
-    pruneDisconnectedEntries(hiddenElements, (placeholder) => placeholder?.remove());
-    // Collapse nested mutation roots after a responsive layout rebuild.
-    const rootSet = new Set(roots);
-    roots.filter((root) => {
-      if (!root.isConnected) return false;
-      for (let ancestor = root.parentElement; ancestor; ancestor = ancestor.parentElement) {
-        if (rootSet.has(ancestor)) return false;
-      }
-      return true;
-    }).forEach(scanRoot);
-  }
-
-  function scanRoot(root) {
-    if (isPaused()) return;
-    selectWithin(root, FEED_UNIT_SELECTOR).forEach(processFeedUnit);
-    processSponsoredLabels(root);
-    processStories(root);
-    processRightRail(root);
-    processNotifications(root);
-  }
-
-  function isPaused() {
-    return pausedUntil > 0 && Date.now() < pausedUntil;
-  }
-
-  function selectWithin(root, selector) {
-    const matches = root instanceof Element && root.matches(selector) ? [root] : [];
-    return matches.concat(Array.from(root.querySelectorAll?.(selector) || []));
-  }
-
-  function processFeedUnit(element) {
-    if (
-      !(element instanceof HTMLElement) ||
-      element.dataset.qfAllowed === "true" ||
-      element.closest("[data-qf-placeholder]") ||
-      element.closest(".qf-hidden") ||
-      element.querySelector(":scope .qf-hidden")
-    ) {
-      return;
-    }
-
-    const itemKey = getItemKey(element);
-    if (itemKey && revealedItemKeys.has(itemKey)) {
-      element.dataset.qfAllowed = "true";
-      return;
-    }
-
-    const rect = element.getBoundingClientRect();
-    const offScreen = rect.bottom < -200 || rect.top > window.innerHeight + 200;
-    if (offScreen && intersectionObserver && !hiddenElements.has(element)) {
-      intersectionObserver.observe(element);
-      return;
-    }
-
-    const links = Array.from(element.querySelectorAll('a[href*="/reel/"]'));
-    const text = element.innerText || element.textContent || "";
-    const category = classifyFeedUnit(
-      {
-        text,
-        pathname: location.pathname,
-        hasReelLink: links.length > 0,
-        reelLinkCount: links.length,
-      },
-      settings,
-    );
-
-    if (category) { hideElement(element, category); return; }
-    if (matchesCustomRules(text, customRules)) { hideElement(element, "custom"); }
-  }
-
-  function processStories(root) {
-    if (!settings?.removeStories) return;
-    selectWithin(root, STORIES_SELECTOR).forEach((element) => {
-      hideElement(findStableContainer(element), null);
-    });
-  }
-
-  function processRightRail(root) {
-    if (!settings?.removeBirthdays) return;
-    const rails = new Set(selectWithin(root, RIGHT_RAIL_SELECTOR));
-    const ancestorRail = root instanceof Element ? root.closest(RIGHT_RAIL_SELECTOR) : null;
-    if (ancestorRail) rails.add(ancestorRail);
-    rails.forEach((rail) => {
-      rail.querySelectorAll('div[role="article"], div[aria-label]').forEach((card) => {
-        const text = card.innerText || card.textContent || "";
-        if (includesPhrase(text, PHRASES.birthdays)) {
-          hideElement(findStableContainer(card), null);
-        }
-      });
-    });
-  }
-
-  function processNotifications(root) {
-    if (!settings?.removeNotifications) return;
-    selectWithin(root, NOTIFICATION_SELECTOR).forEach((element) => {
-      if (element.closest("[data-qf-placeholder], [data-qf-video-control], #qf-fallback-toast")) return;
-      // Status regions also announce loading and navigation on mobile layouts.
-      // A generic live region is not enough evidence that this is a toast.
-      if (!element.closest('[data-pagelet*="Toast"], [data-visualcompletion="ignore-dynamic"]')) return;
-      hideElement(element, null);
-    });
-  }
-
-  function findStableContainer(element) {
-    const article = element.closest('[role="article"], article');
-    if (article) return article;
-    const pagelet = element.closest('[data-pagelet]');
-    // Mobile often gives only the application shell a pagelet identifier.
-    // Keep the hide local when that ancestor owns the main feed.
-    if (pagelet && !pagelet.matches('main, [role="main"], [role="feed"]') &&
-        !pagelet.querySelector('main, [role="main"], [role="feed"]')) return pagelet;
-    return element;
-  }
-
-  function hideElement(element, category) {
-    if (
-      !(element instanceof HTMLElement) ||
-      element.matches('html, body, main, [role="main"], [role="feed"], #mount_0_0') ||
-      element.querySelector('main, [role="main"], [role="feed"]') ||
-      element.matches('[aria-busy="true"], [role="progressbar"]') ||
-      element.dataset.qfAllowed === "true" ||
-      hiddenElements.has(element)
-    ) {
-      return;
-    }
-    const placeholder = settings.cleanMode ? null : createPlaceholder(category, element);
-    hiddenElements.set(element, placeholder);
-    if (placeholder) element.insertAdjacentElement("afterend", placeholder);
-    element.classList.add("qf-hidden");
-    element.setAttribute("data-qf-filtered", category || "other");
-    if (debugMode) {
-      console.debug("[QuietFeed]", category || "other", element.innerText?.slice(0, 80), element);
-    }
-
-    if (category && !countedElements.has(element)) {
-      countedElements.add(element);
-      if (category in pendingCounts) {
-        pendingCounts[category] += 1;
-      }
-      appendFilterLog(
-        category,
-        (element.innerText || element.textContent || "").slice(0, 120),
-        extractPostMeta(element),
-      );
-      scheduleCountFlush();
-    }
-  }
-
-  function extractPostMeta(element) {
-    let url = null;
-    const link = element.querySelector(POST_LINK_SELECTOR);
-    if (link?.href) {
-      try {
-        url = new URL(link.href, location.href).href;
-      } catch {
-        // Ignore malformed hrefs; log entry just won't have a link.
-      }
-    }
-    const authorLink = element.querySelector(POST_AUTHOR_SELECTOR);
-    const author = authorLink ? (authorLink.textContent || "").trim().slice(0, 80) : null;
-    return { url, author: author || null };
-  }
-
-  function restoreAll() {
-    hiddenElements.forEach((placeholder, element) => {
-      placeholder?.remove();
-      if (!element.isConnected) return;
-      element.classList.remove("qf-hidden");
-      element.removeAttribute("data-qf-filtered");
-    });
-    hiddenElements.clear();
-  }
-
-  function createPlaceholder(category, element) {
-    const placeholder = document.createElement("div");
-    placeholder.className = "qf-placeholder";
-    placeholder.setAttribute("data-qf-placeholder", "true");
-    renderShowPrompt(placeholder, category, element);
-    return placeholder;
-  }
-
-  function renderShowPrompt(placeholder, category, element) {
-    placeholder.replaceChildren();
-    const message = document.createElement("span");
-    message.textContent = `Quiet Feed removed a ${category || "distracting"} item.`;
-    const showButton = document.createElement("button");
-    showButton.type = "button";
-    showButton.className = "qf-show-button";
-    showButton.textContent = "Show this item";
-    showButton.addEventListener("click", () => {
-      const itemKey = getItemKey(element);
-      rememberRevealedItem(itemKey);
-      element.dataset.qfAllowed = "true";
-      element.classList.remove("qf-hidden");
-      element.removeAttribute("data-qf-filtered");
-      hiddenElements.delete(element);
-      renderHideAgainPrompt(placeholder, category, element, itemKey);
-    });
-    placeholder.append(message, showButton);
-  }
-
-  function renderHideAgainPrompt(placeholder, category, element, itemKey) {
-    placeholder.replaceChildren();
-    const message = document.createElement("span");
-    message.textContent = "Quiet Feed is showing this item.";
-    const hideButton = document.createElement("button");
-    hideButton.type = "button";
-    hideButton.className = "qf-show-button";
-    hideButton.textContent = "Hide again";
-    hideButton.addEventListener("click", () => {
-      forgetRevealedItem(itemKey);
-      delete element.dataset.qfAllowed;
-      placeholder.remove();
-      hideElement(element, category);
-    });
-    placeholder.append(message, hideButton);
-  }
-
-  function getItemKey(element) {
-    const link = element.querySelector(POST_LINK_SELECTOR);
-    if (link?.href) {
-      try {
-        const url = new URL(link.href, location.href);
-        const storyId = url.searchParams.get("story_fbid");
-        return storyId ? `story:${storyId}` : `${url.hostname}${url.pathname}`;
-      } catch {
-        // Fall through to a stable pagelet when Facebook provides one.
-      }
-    }
-    const pagelet = element.getAttribute("data-pagelet");
-    return /^FeedUnit_\d{5,}$/.test(pagelet || "") ? `pagelet:${pagelet}` : null;
-  }
-
-  function rememberRevealedItem(itemKey) {
-    if (!itemKey) return;
-    revealedItemKeys.add(itemKey);
-    if (revealedItemKeys.size > 500) {
-      revealedItemKeys.delete(revealedItemKeys.values().next().value);
-    }
-    persistRevealedKeys();
-  }
-
-  function forgetRevealedItem(itemKey) {
-    if (!itemKey) return;
-    revealedItemKeys.delete(itemKey);
-    persistRevealedKeys();
-  }
-
-  function persistRevealedKeys() {
-    chrome.storage.session
-      .set({ quietFeedRevealed: [...revealedItemKeys] })
-      .catch(() => {});
-  }
-
-  function loadRevealedKeys() {
-    chrome.storage.session.get("quietFeedRevealed").then((stored) => {
-      const keys = stored?.quietFeedRevealed;
-      if (Array.isArray(keys)) {
-        keys.slice(-500).forEach((k) => revealedItemKeys.add(k));
-      }
-    }).catch(() => {});
-  }
-
-  function scheduleCountFlush() {
-    clearTimeout(countTimer);
-    countTimer = setTimeout(flushCounts, 800);
-  }
-
-  async function flushCounts() {
-    const delta = { ...pendingCounts };
-    const entries = pendingLogEntries.splice(0);
-    for (const key of Object.keys(pendingCounts)) pendingCounts[key] = 0;
-    if (!Object.values(delta).some(Boolean) && entries.length === 0) return;
-    try {
-      await chrome.runtime.sendMessage({ type: "QF_INCREMENT_STATS", delta, entries });
-    } catch (error) {
-      console.debug("Quiet Feed counter update was deferred", error);
-      for (const key of Object.keys(pendingCounts)) pendingCounts[key] += delta[key];
-      pendingLogEntries.unshift(...entries);
-      scheduleCountFlush();
-    }
-  }
-
-  function appendFilterLog(category, text, meta) {
-    appendFilterLogEntries([{
-      ts: Date.now(),
-      category,
-      text: text.trim().slice(0, 120),
-      url: meta?.url || null,
-      author: meta?.author || null,
-    }]);
-  }
-
-  function appendFilterLogEntries(newEntries) {
-    pendingLogEntries.push(...newEntries);
-    if (pendingLogEntries.length > 100) {
-      pendingLogEntries.splice(0, pendingLogEntries.length - 100);
-    }
-  }
-
-  const INDICATOR_STATUS_TITLE = {
-    advanced: "Quiet Feed: advanced filters active",
-    fallback: "Quiet Feed: basic filters active",
-    waiting: "Quiet Feed: starting…",
-  };
-
-  function ensureIndicator() {
-    if (indicatorEl?.isConnected) return indicatorEl;
-    indicatorEl = document.createElement("div");
-    indicatorEl.id = "qf-indicator";
-    indicatorEl.className = "qf-indicator";
-    indicatorEl.setAttribute("aria-hidden", "true");
-    const dot = document.createElement("span");
-    dot.className = "qf-indicator__dot";
-    const label = document.createElement("span");
-    label.className = "qf-indicator__label";
-    label.textContent = "Quiet Feed";
-    indicatorEl.append(dot, label);
-    (document.body || document.documentElement).appendChild(indicatorEl);
-    return indicatorEl;
+    chrome.runtime.sendMessage({ type: "QF_SET_FILTER_STATUS", status: getFilterStatus() }).catch(() => {});
   }
 
   function updateIndicator() {
-    if (!settings?.showIndicator) {
+    if (!settings?.showIndicator || !document.body) {
       indicatorEl?.remove();
       indicatorEl = null;
       return;
     }
-    const el = ensureIndicator();
-    const status = getFilterStatus();
-    el.dataset.status = status;
-    el.title = INDICATOR_STATUS_TITLE[status];
+    if (!indicatorEl?.isConnected) {
+      indicatorEl = document.createElement("div");
+      indicatorEl.id = "qf-indicator";
+      indicatorEl.className = "qf-indicator";
+      indicatorEl.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.className = "qf-indicator__label";
+      indicatorEl.append(label);
+      document.body.append(indicatorEl);
+    }
+    indicatorEl.dataset.status = getFilterStatus();
+    indicatorEl.firstElementChild.textContent = isPaused() ? "Quiet Feed paused" : "Quiet Feed";
   }
 
-  function showFallbackToast() {    const toast = document.createElement("div");
-    toast.id = "qf-fallback-toast";
-    toast.setAttribute("role", "status");
-    toast.setAttribute("aria-live", "polite");
-    toast.textContent = "Quiet Feed: using basic filters (advanced hooks unavailable).";
-    Object.assign(toast.style, {
-      position: "fixed",
-      bottom: "20px",
-      right: "20px",
-      zIndex: "999999",
-      padding: "10px 14px",
-      borderRadius: "8px",
-      background: "var(--qf-filter-surface, #242526)",
-      color: "var(--qf-filter-secondary, #b0b3b8)",
-      font: "13px/1.4 'Segoe UI',system-ui,sans-serif",
-      boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
-      maxWidth: "min(320px, calc(100vw - 40px))",
-      boxSizing: "border-box",
-      opacity: "1",
-      transition: "opacity 600ms ease",
-    });
-    (document.body || document.documentElement).appendChild(toast);
-    setTimeout(() => { toast.style.opacity = "0"; }, 4000);
-    setTimeout(() => { toast.remove(); }, 4700);
+  function handleMutations(records) {
+    checkNavigation();
+    if (settings?.showIndicator && !indicatorEl?.isConnected) updateIndicator();
+    if (isPaused()) return;
+    let lastText;
+    for (const record of records) {
+      if (record.type === "characterData") {
+        if (record.target === lastText) continue;
+        lastText = record.target;
+      }
+      const node = record.target instanceof Element ? record.target : record.target.parentElement;
+      if (record.attributeName === "hidden" || record.attributeName === "data-qf-removed") {
+        if (node.matches("[data-qf-removed][hidden]")) pauseVideos(node);
+        if (record.attributeName === "hidden") continue;
+      }
+      if (!node || node.closest(EXCLUDED)) continue;
+      const owner = node.closest(UNIT + ", [data-qf-filtered], [data-qf-allowed], " + RAIL);
+      if (owner) scheduleScan(owner);
+      else if (record.type === "attributes") scheduleScan(node);
+      else for (const added of record.addedNodes) {
+        if (added instanceof Element && !added.matches(EXCLUDED)) scheduleScan(added);
+      }
+      if (record.removedNodes.length && hiddenElements.size && !scanTimer) scheduleScan(null);
+    }
   }
 
-  function injectStyle() {
-    const style = document.createElement("style");
-    style.id = "quiet-feed-style";
-    style.textContent = [
-      ".qf-hidden{display:none!important}",
-      "#right_rail_container section:has(.qf-hidden-side-ad),[role=\"complementary\"] section:has(.qf-hidden-side-ad){display:none!important}",
-      ".qf-placeholder{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;padding:10px 14px;border-radius:8px;color:#65676b;background:#fff;border:1px solid rgba(0,0,0,0.08);font:14px/1.34 'Segoe UI',system-ui,sans-serif}",
-      "@media(prefers-color-scheme:dark){.qf-placeholder{color:#b0b3b8;background:#242526;border-color:rgba(255,255,255,0.06)}}",
-      ".qf-show-button{padding:6px 12px;border:1px solid rgba(0,0,0,0.15);border-radius:20px;background:#f0f2f5;color:#050505;cursor:pointer;font:600 13px/1 'Segoe UI',system-ui,sans-serif;white-space:nowrap;transition:background 100ms ease}",
-      ".qf-show-button:hover{background:#e4e6eb}",
-      "@media(prefers-color-scheme:dark){.qf-show-button{border-color:rgba(255,255,255,0.1);background:#3a3b3c;color:#e4e6eb}.qf-show-button:hover{background:#4e4f50}}",
-      ".qf-show-button:focus-visible{outline:2px solid #1877f2;outline-offset:2px}",
-      "@media(prefers-color-scheme:dark){.qf-show-button:focus-visible{outline-color:#2374e1}}",
-      "@media(max-width:480px){.qf-placeholder{flex-wrap:wrap;gap:8px;min-width:0;padding:10px}.qf-placeholder>span{min-width:0;overflow-wrap:anywhere}}",
-      "@media(max-width:480px){.qf-indicator{left:8px;bottom:8px;padding:6px}.qf-indicator__label{display:none}}",
-      ".qf-indicator{position:fixed;left:20px;bottom:20px;z-index:999998;display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:20px;background:#fff;border:1px solid rgba(0,0,0,0.08);box-shadow:0 2px 8px rgba(0,0,0,0.15);font:600 12px/1 'Segoe UI',system-ui,sans-serif;color:#65676b;user-select:none;pointer-events:none}",
-      "@media(prefers-color-scheme:dark){.qf-indicator{background:#242526;border-color:rgba(255,255,255,0.06);color:#b0b3b8}}",
-      ".qf-indicator__dot{width:8px;height:8px;border-radius:50%;background:#8a8d91;flex-shrink:0}",
-      ".qf-indicator[data-status=\"advanced\"] .qf-indicator__dot{background:#42b72a}",
-      ".qf-indicator[data-status=\"fallback\"] .qf-indicator__dot{background:#f7b928}",
-    ].join("");
-    (document.head || document.documentElement).appendChild(style);
+  function scheduleScan(node) {
+    if (node) pendingScanRoots.add(node);
+    if (!scanTimer) scanTimer = setTimeout(scanPendingNodes, 65);
+  }
+
+  function scanPendingNodes() {
+    scanTimer = null;
+    if (isPaused() || !document.body) return;
+    for (const [element, record] of hiddenElements) {
+      if (!element.isConnected) restore(element);
+      else if (record.placeholder && record.placeholder.previousElementSibling !== element) {
+        element.after(record.placeholder);
+      }
+    }
+    const roots = new Set(pendingScanRoots);
+    pendingScanRoots.clear();
+    const units = new Set();
+    for (const root of roots) {
+      if (!root.isConnected) continue;
+      let ancestor = root.parentNode;
+      while (ancestor && !roots.has(ancestor)) ancestor = ancestor.parentNode;
+      if (ancestor) continue;
+      for (const candidate of selectWithin(root, UNIT)) {
+        const unit = feedUnit(candidate);
+        if (unit) units.add(unit);
+        else if (hiddenElements.has(candidate)) restore(candidate);
+      }
+      if (root instanceof Element && hiddenElements.has(root) && !root.closest(RAIL) && !root.matches(UNIT + ", " + STORIES + ", " + TOAST)) restore(root);
+      scanExtras(root);
+    }
+    for (const element of units) {
+      // A display:contents feed wrapper has no box for IntersectionObserver.
+      // Process the small set of reel grids directly, including lazy tiles.
+      if (hiddenElements.has(element) || (settings.removeReels && element.querySelector(GRID_REEL))) {
+        intersectionObserver.unobserve(element);
+        processFeedUnit(element);
+      } else intersectionObserver.observe(element);
+    }
+  }
+
+  function selectWithin(root, selector) {
+    const nodes = Array.from(root.querySelectorAll(selector));
+    if (root instanceof Element && root.matches(selector)) nodes.unshift(root);
+    return nodes;
+  }
+
+  function feedUnit(element) {
+    if (element.closest(EXCLUDED + ", " + RAIL) ||
+        element.matches('main, [role="main"], [role="feed"], [role="progressbar"], [aria-busy="true"]') ||
+        element.querySelector('main, [role="main"], [role="feed"]')) return null;
+    // Nested articles are generally comments. Prefer the outer post, including
+    // duplicate Comet wrappers, but never promote a carousel or a whole feed.
+    const parent = element.parentElement?.closest(UNIT);
+    if (parent && !parent.matches('[role="feed"], [role="main"], main') && !parent.querySelector('[role="feed"]')) {
+      return feedUnit(parent);
+    }
+    const unscoped = element.matches("[aria-posinset]") && !element.matches(ARTICLE) &&
+      !element.closest('main, [role="main"], [role="feed"]');
+    // Some layouts lack a main landmark or gate only one tile in React.
+    // Require a real shelf with an unhandled tile before taking ownership.
+    if ((unscoped || element.querySelector("[data-qf-removed]")) && !isReelGrid(element)) return null;
+    return element;
+  }
+
+  function scanExtras(root) {
+    if (settings.removeStories && !/^\/stories(?:\/|$)/.test(location.pathname)) {
+      for (const tray of selectWithin(root, STORIES)) {
+        if (!tray.closest(EXCLUDED + ", " + UNIT + ", " + RAIL) && !tray.querySelector('[role="feed"]')) {
+          hideElement(tray, "other");
+        }
+      }
+    }
+    if (settings.removeNotifications) {
+      for (const toast of selectWithin(root, TOAST)) {
+        if (!toast.closest(EXCLUDED) && !toast.querySelector('[role="alert"], [role="progressbar"], button, a')) {
+          hideElement(toast, "other");
+        }
+      }
+    }
+    if (!settings.removeBirthdays && !settings.removeSponsored) return;
+    const rail = root instanceof Element ? root.closest(RAIL) : null;
+    for (const column of rail ? [rail] : selectWithin(root, RAIL)) {
+      for (const section of column.querySelectorAll('section, article, [role="article"], [data-pagelet*="Birthday"]')) {
+        if (section.closest(EXCLUDED) || section.querySelector('section, article, [role="article"], .qf-hidden-side-ad')) continue;
+        const header = section.querySelector('h2, h3, h4, [role="heading"]');
+        const title = header?.textContent || section.getAttribute("aria-label") || "";
+        if (settings.removeSponsored && isSponsoredLabel(title)) hideElement(section, "sponsored");
+        else if (settings.removeBirthdays && includesPhrase(title, PHRASES.birthdays)) hideElement(section, "other");
+        else restore(section);
+      }
+    }
+  }
+
+  // Facebook renders both timestamps and sponsor labels with chains of SVG
+  // <use> nodes. Read only local fragments and stop on cycles or broken refs.
+  function svgLabel(use, element) {
+    let node = use;
+    const seen = new Set();
+    while (node && seen.size < 32) {
+      const ref = node.getAttribute("href") || node.getAttribute("xlink:href");
+      if (!ref?.startsWith("#") || seen.has(ref)) break;
+      seen.add(ref);
+      const target = document.getElementById(ref.slice(1));
+      // The referenced definitions can arrive later, outside the post.
+      // Retry this reference once, without re-scanning unrelated cards.
+      if (!target && retriedLabels.get(use) !== ref) {
+        retriedLabels.set(use, ref);
+        setTimeout(() => {
+          if (use.isConnected && element.isConnected && !isPaused()) scheduleScan(element);
+        }, 350);
+      }
+      if (!(target instanceof SVGElement)) break;
+      if (target.localName === "text") return target.textContent;
+      node = target.localName === "use" ? target : target.querySelector("use");
+      if (!node) return target.querySelector("text")?.textContent;
+    }
+    return "";
+  }
+
+  // A position wrapper may own a post directly, or its first article may
+  // hold the post. Articles following the post header/message are comments.
+  function postBody(element) {
+    if (element.matches(ARTICLE)) return element;
+    const first = element.querySelector(ARTICLE + ", header, " + AUTHOR + ", " + MESSAGE + ", " + POST_LINK);
+    return first?.matches(ARTICLE) ? first : element;
+  }
+
+  function inReply(node, body) {
+    const article = node.closest(ARTICLE);
+    return article && article !== body;
+  }
+
+  function reelId(link, body) {
+    if (inReply(link, body) || link.closest(MESSAGE + ", " + EXCLUDED) || !isFacebookUrl(link.href)) return null;
+    return link.pathname.match(/^\/reels?\/([a-z0-9_-]+)\/?$/i)?.[1];
+  }
+
+  function isReelGrid(element) {
+    if (!settings.removeReels || /^\/reels?(?:\/|$)/i.test(location.pathname) ||
+        !element.querySelector(GRID_REEL) || element.querySelector("[data-qf-removed][data-qf-allowed]")) return false;
+    const body = postBody(element);
+    const title = body.querySelector('h2, h3, h4, [role="heading"]');
+    return title && !inReply(title, body) && !title.closest(MESSAGE + ", " + AUTHOR + ", " + EXCLUDED) &&
+      REEL_HEADINGS.has(normalizeText(title.textContent)) &&
+      Array.from(body.querySelectorAll(GRID_REEL)).some((link) => reelId(link, body));
+  }
+
+  function readHeaders(element) {
+    const labels = [element.getAttribute("aria-label")];
+    const selector = 'header, h2, h3, h4, [role="heading"], a, [role="link"], [aria-label], [aria-labelledby], svg use';
+    const ignored = MESSAGE + ", " + AUTHOR + ', [role="toolbar"], [role="button"], [role="comment"], [contenteditable="true"]';
+    for (const node of element.querySelectorAll(selector)) {
+      if (node.closest(ignored) || inReply(node, element)) continue;
+      if (node.localName === "use") {
+        if (!node.closest("defs") && node.closest('a, [role="link"], header')) labels.push(svgLabel(node, element));
+        continue;
+      }
+      if (node.hasAttribute("aria-label")) labels.push(node.getAttribute("aria-label"));
+      for (const id of node.getAttribute("aria-labelledby")?.split(/\s+/).slice(0, 4) || []) {
+        labels.push(document.getElementById(id)?.textContent?.slice(0, 100));
+      }
+      if (!node.matches('header, h2, h3, h4, [role="heading"], a, [role="link"]')) continue;
+      if (node.textContent.length <= 100) labels.push(node.textContent);
+      if (node.matches("header")) for (const text of node.querySelectorAll("span")) {
+        if (text.textContent.length <= 64) labels.push(text.textContent);
+      }
+    }
+    return labels;
+  }
+
+  function processFeedUnit(element) {
+    if (feedUnit(element) !== element || element.closest(EXCLUDED)) {
+      restore(element);
+      return;
+    }
+    const body = postBody(element);
+    const links = new Set();
+    if (settings.removeReels) {
+      for (const link of body.querySelectorAll(REEL_LINK)) {
+        const id = reelId(link, body);
+        if (id) links.add(id);
+      }
+    }
+    const labels = readHeaders(body);
+    if (body !== element) labels.push(element.getAttribute("aria-label"));
+    let category = classifyFeedUnit({
+      labels, pathname: location.pathname, hasReelLink: links.size > 0, reelLinkCount: links.size,
+      isReelShelf: Boolean(element.matches('[data-pagelet*="ReelsTray"]') ||
+        element.querySelector('[data-pagelet*="ReelsTray"]') ||
+        (links.size === 1 && settings.allowFriendsReels && isReelGrid(element))),
+    }, settings);
+    if (!category && customRules.length && matchesCustomRules(postText(body), customRules)) category = "custom";
+    if (category) hideElement(element, category, body);
+    else restore(element);
+  }
+
+  function postText(element) {
+    const message = element.querySelector(MESSAGE);
+    if (message && !inReply(message, element)) return message.textContent.trim();
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let text = "";
+    while (walker.nextNode() && text.length < 2400) {
+      const parent = walker.currentNode.parentElement;
+      if (parent.closest('script, style, svg, header, [role="toolbar"], [role="button"], [aria-hidden="true"], [data-qf-video-control], [role="comment"], [contenteditable="true"]')) continue;
+      if (inReply(parent, element)) continue;
+      text += " " + walker.currentNode.data;
+    }
+    return text.trim().replace(/\s+/g, " ");
+  }
+
+  function postUrl(element) {
+    for (const link of element.querySelectorAll(POST_LINK)) {
+      if (inReply(link, element) || !isFacebookUrl(link.href) || link.closest(MESSAGE + ', [role="comment"]')) continue;
+      const url = new URL(link.href);
+      const id = url.searchParams.get("story_fbid");
+      if (id || /\/(?:posts|reel|videos|permalink)\/[\w.-]+/.test(url.pathname)) return url;
+    }
+    return null;
+  }
+
+  function hideElement(element, category, body = element) {
+    if (!(element instanceof HTMLElement) ||
+        element.matches('html, body, main, [role="main"], [role="feed"], [role="complementary"], [aria-busy="true"]') ||
+        element.querySelector('main, [role="main"], [role="feed"]')) return;
+    const url = category !== "other" && postUrl(body);
+    let itemKey = url ? url.searchParams.get("story_fbid")
+      ? "story:" + url.searchParams.get("story_fbid") : url.hostname + url.pathname : null;
+    // A manually revealed individual reel may also be the first tile.
+    if (itemKey && category === "reels" && body.querySelector(GRID_REEL)) itemKey = "shelf:" + itemKey;
+    const previous = hiddenElements.get(element);
+    // Virtualized anonymous ads can reuse the same node. Compare only the
+    // message on that node, never persist it as a session reveal key.
+    const identity = itemKey || category + ":" + (body.querySelector(MESSAGE)?.textContent.slice(0, 120) || "");
+    if (previous?.category === category && previous.identity === identity) return;
+    restore(element);
+    const revealed = Boolean(itemKey && revealedItemKeys.has(itemKey));
+    const record = { category, identity, placeholder: null };
+    hiddenElements.set(element, record);
+    if (!settings.cleanMode || revealed) {
+      const box = document.createElement("div");
+      box.className = "qf-placeholder";
+      box.dataset.qfPlaceholder = "true";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "qf-show-button";
+      box.append(document.createElement("span"), button);
+      button.addEventListener("click", async () => {
+        if (hiddenElements.get(element) !== record || !element.isConnected) return;
+        const show = element.dataset.qfAllowed !== "true";
+        displayItem(element, record, show);
+        if (itemKey) {
+          if (show) revealedItemKeys.add(itemKey);
+          else revealedItemKeys.delete(itemKey);
+          if (revealedItemKeys.size > 500) revealedItemKeys.delete(revealedItemKeys.values().next().value);
+          try {
+            const response = await chrome.runtime.sendMessage({ type: "QF_SET_REVEALED", key: itemKey, revealed: show });
+            if (!response?.ok) throw new Error("Reveal unavailable");
+          } catch {
+            console.warn("Quiet Feed could only remember this choice in this tab.");
+          }
+        }
+      });
+      element.after(box);
+      record.placeholder = box;
+    }
+    displayItem(element, record, revealed);
+    if (revealed || category === "other" || countedElements.get(element) === identity) return;
+    countedElements.set(element, identity);
+    pendingCounts[category]++;
+    const author = element.querySelector(AUTHOR + ", h2 a, h3 a, h4 a")?.textContent.trim().slice(0, 80);
+    appendFilterLog([{ ts: Date.now(), category, text: postText(body).slice(0, 120), url: url?.href, author }]);
+    scheduleCountFlush();
+  }
+
+  function displayItem(element, { category, placeholder }, show) {
+    element.classList.toggle("qf-hidden", !show);
+    if (show) {
+      element.dataset.qfAllowed = "true";
+      delete element.dataset.qfFiltered;
+    } else {
+      element.dataset.qfFiltered = category;
+      delete element.dataset.qfAllowed;
+      pauseVideos(element);
+    }
+    if (placeholder) {
+      placeholder.firstElementChild.textContent = show ? "Shown by request" : LABELS[category];
+      placeholder.lastElementChild.textContent = show ? "Hide again" : "Show post";
+    }
+  }
+
+  function restore(element) {
+    const record = hiddenElements.get(element);
+    if (!record) return;
+    hiddenElements.delete(element);
+    record.placeholder?.remove();
+    element.classList.remove("qf-hidden");
+    delete element.dataset.qfFiltered;
+    delete element.dataset.qfAllowed;
+  }
+
+  function appendFilterLog(entries) {
+    pendingLogEntries.push(...entries);
+    if (pendingLogEntries.length > 100) pendingLogEntries.splice(0, pendingLogEntries.length - 100);
+  }
+  function scheduleCountFlush() {
+    if (!countTimer) countTimer = setTimeout(flushCounts, 500 * 2 ** retries);
+  }
+  async function flushCounts() {
+    clearTimeout(countTimer);
+    countTimer = null;
+    const delta = { ...pendingCounts };
+    const entries = pendingLogEntries.splice(0);
+    if (!Object.values(delta).some(Boolean) && !entries.length) return;
+    Object.assign(pendingCounts, QuietFeed.DEFAULT_STATS);
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "QF_INCREMENT_STATS", delta, entries });
+      if (!response?.ok) throw new Error("Storage unavailable");
+      retries = 0;
+    } catch {
+      for (const key of Object.keys(delta)) pendingCounts[key] += delta[key];
+      pendingLogEntries.unshift(...entries);
+      appendFilterLog([]);
+      if (retries < 3 && chrome.runtime?.id) {
+        retries++;
+        scheduleCountFlush();
+      } else console.warn("Quiet Feed could not save counts. Reload the tab to reconnect.");
+    }
   }
 })();

@@ -3,7 +3,9 @@
 
   const PHRASES = Object.freeze({
     sponsored: [
+      "ad",
       "sponsored",
+      "quảng cáo",
       "được tài trợ",
       "duoc tai tro",
       "patrocinado",
@@ -18,6 +20,7 @@
     suggested: [
       "suggested for you",
       "suggested post",
+      "recommended for you",
       "gợi ý cho bạn",
       "goi y cho ban",
       "đề xuất cho bạn",
@@ -40,6 +43,7 @@
       "nhom ban co the thich",
       "nhóm bạn nên tham gia",
       "nhom ban nen tham gia",
+      "nhóm gợi ý",
     ],
     people: [
       "people you may know",
@@ -60,15 +64,23 @@
       .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
-      .toLocaleLowerCase()
+      .toLowerCase()
       .replace(/\s+/g, " ")
       .trim();
   }
 
-  const SPONSORED_LABELS = new Set(PHRASES.sponsored.map((phrase) => normalizeText(phrase)));
+  // The header can spread a single label across several spans. Never search
+  // for these short words (especially "Ad") inside arbitrary post text.
+  const labelsByType = Object.fromEntries(Object.entries(PHRASES).map(([key, phrases]) => [
+    key, new Set(phrases.map(labelKey)),
+  ]));
+
+  function labelKey(value) {
+    return normalizeText(value).replace(/\s/g, "").replace(/đ/g, "d");
+  }
 
   function isSponsoredLabel(value) {
-    return SPONSORED_LABELS.has(normalizeText(value));
+    return labelsByType.sponsored.has(labelKey(value));
   }
 
   function includesPhrase(text, phrases) {
@@ -76,71 +88,64 @@
     return phrases.some((phrase) => normalized.includes(normalizeText(phrase)));
   }
 
+  function adSettingFor(pathname) {
+    if (/^\/marketplace(?:\/|$)/i.test(pathname)) return "removeMarketplaceAds";
+    if (/^\/search(?:\/|$)/i.test(pathname)) return "removeSearchAds";
+    return "removeSponsored";
+  }
+
   function classifyFeedUnit(context, settings) {
-    const text = normalizeText(context.text).slice(0, 2400);
-    const pathname = normalizeText(context.pathname);
+    // Supplying an empty list is meaningful. A message or comment containing
+    // the word "Sponsored" is not evidence when we have inspected its header.
+    const headers = Array.isArray(context.labels)
+      ? context.labels
+      : [String(context.text || "").slice(0, 300)];
+    const keys = headers.flatMap((value) =>
+      typeof value === "string" ? value.split(/[\n\r·•]/).map(labelKey) : []);
+    const has = (type) => keys.some((key) => labelsByType[type].has(key));
 
-    if (settings.removeSponsored && includesPhrase(text, PHRASES.sponsored)) {
-      return "sponsored";
+    if (settings[adSettingFor(context.pathname)] && has("sponsored")) return "sponsored";
+    if ((settings.removeSuggested && has("suggested")) ||
+        (settings.removeGroupSuggestions && has("groups")) ||
+        (settings.removePeopleSuggestions && has("people"))) return "suggested";
+
+    if (settings.removeReels && !/^\/reels?(?:\/|$)/i.test(context.pathname)) {
+      if (context.isReelShelf || context.reelLinkCount > 1) return "reels";
+      if (context.hasReelLink && (!settings.allowFriendsReels || has("suggested"))) return "reels";
     }
-
-    if (
-      settings.removeMarketplaceAds &&
-      pathname.includes("/marketplace") &&
-      includesPhrase(text, PHRASES.sponsored)
-    ) {
-      return "sponsored";
-    }
-
-    if (
-      settings.removeSearchAds &&
-      pathname.includes("/search") &&
-      includesPhrase(text, PHRASES.sponsored)
-    ) {
-      return "sponsored";
-    }
-
-    if (settings.removeSuggested && includesPhrase(text, PHRASES.suggested)) {
-      return "suggested";
-    }
-
-    if (settings.removeGroupSuggestions && includesPhrase(text, PHRASES.groups)) {
-      return "suggested";
-    }
-
-    if (settings.removePeopleSuggestions && includesPhrase(text, PHRASES.people)) {
-      return "suggested";
-    }
-
-    if (settings.removeReels && context.hasReelLink) {
-      const isRecommendationShelf =
-        context.reelLinkCount > 1 ||
-        includesPhrase(text, PHRASES.reels) ||
-        includesPhrase(text, PHRASES.suggested);
-      if (!settings.allowFriendsReels || isRecommendationShelf) {
-        return "reels";
-      }
-    }
-
     return null;
+  }
+
+  // Storage changes replace the rule list. Avoid recompiling every expression
+  // and normalizing every keyword for each card as the feed scrolls.
+  const compiledRules = new WeakMap();
+
+  function compileRule(rule) {
+    if (typeof rule?.pattern !== "string" || !rule.pattern.trim()) return null;
+    if (rule.type === "regex") {
+      try { return new RegExp(rule.pattern, "i"); } catch { return null; }
+    }
+    if (rule.type !== "keyword") return null;
+    return normalizeText(rule.pattern).replace(/đ/g, "d");
   }
 
   function matchesCustomRules(text, rules) {
     if (!Array.isArray(rules) || rules.length === 0) return false;
-    const normalized = normalizeText(text).slice(0, 2400);
-    return rules.some((rule) => {
-      if (!rule || typeof rule !== "object") return false;
-      if (rule.type === "regex") {
-        try { return new RegExp(rule.pattern, "i").test(normalized); } catch { return false; }
-      }
-      return normalized.includes(normalizeText(rule.pattern || ""));
-    });
+    if (!compiledRules.has(rules)) compiledRules.set(rules, rules.map(compileRule).filter(Boolean));
+    const message = String(text || "").slice(0, 2400);
+    const normalized = normalizeText(message);
+    if (!normalized) return false;
+    const folded = normalized.replace(/đ/g, "d");
+    return compiledRules.get(rules).some((rule) => typeof rule === "string"
+      ? folded.includes(rule)
+      : rule.test(normalized) || (message !== normalized && rule.test(message)));
   }
 
   const api = Object.freeze({
     PHRASES,
     normalizeText,
     isSponsoredLabel,
+    adSettingFor,
     includesPhrase,
     classifyFeedUnit,
     matchesCustomRules,

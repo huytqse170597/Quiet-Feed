@@ -9,6 +9,9 @@
   });
 
   const SCHEMA_VERSION = 2;
+  const MAX_CUSTOM_RULES = 100;
+  const MAX_RULE_LENGTH = 256;
+  const MAX_LOG_ENTRIES = 100;
 
   const FEATURES = Object.freeze([
     {
@@ -62,7 +65,7 @@
     },
     {
       key: "allowFriendsReels",
-      label: "Allow friends' reels",
+      label: "Keep individual reels",
       description: "Keep individual reel posts while still hiding reel recommendation shelves.",
       group: "feed",
       defaultValue: false,
@@ -163,29 +166,127 @@
     return Object.fromEntries(
       Object.keys(DEFAULT_STATS).map((key) => [
         key,
-        Number.isFinite(input[key]) && input[key] >= 0 ? Math.floor(input[key]) : 0,
+        Number.isSafeInteger(input[key]) && input[key] >= 0 ? input[key] : 0,
       ]),
     );
   }
 
   function sanitizeLogEntries(value) {
     if (!Array.isArray(value)) return [];
-    const validCategories = new Set(Object.keys(DEFAULT_STATS));
+    const now = Date.now();
     return value
+      .slice(-MAX_LOG_ENTRIES)
       .filter(
         (entry) =>
           entry &&
           typeof entry === "object" &&
-          validCategories.has(entry.category) &&
+          typeof entry.category === "string" &&
+          Object.hasOwn(DEFAULT_STATS, entry.category) &&
           typeof entry.text === "string",
       )
       .map((entry) => ({
-        ts: Number(entry.ts) || Date.now(),
+        ts: Number.isSafeInteger(entry.ts) && entry.ts > 0 && entry.ts <= now ? entry.ts : now,
         category: entry.category,
-        text: String(entry.text).slice(0, 120),
-        url: typeof entry.url === "string" ? entry.url.slice(0, 300) : null,
+        text: entry.text.slice(0, 120),
+        url: postLink(entry.url),
         author: typeof entry.author === "string" ? entry.author.slice(0, 80) : null,
       }));
+  }
+
+  // Store post permalinks only. Facebook appends tracking IDs and signed
+  // parameters that should not survive a visit in the local history.
+  function postLink(value) {
+    if (!isFacebookUrl(value)) return null;
+    const url = new URL(value);
+    const query = new URLSearchParams(url.search);
+    if (!/\/(posts|videos|reel|groups|permalink)\//.test(url.pathname) &&
+        !/^\/(story\.php|permalink\.php|photo(?:\.php)?|watch)\/?$/.test(url.pathname)) return null;
+    url.hash = "";
+    url.search = "";
+    for (const key of ["story_fbid", "id", "fbid", "v"]) {
+      const id = query.get(key);
+      if (id && /^[\w.-]{1,150}$/.test(id)) url.searchParams.set(key, id);
+    }
+    return url.href.length <= 512 ? url.href : null;
+  }
+
+  function validateCustomRule(rule) {
+    if (!rule || !["keyword", "regex"].includes(rule.type) || typeof rule.pattern !== "string" ||
+        !rule.pattern.trim() || rule.pattern.length > MAX_RULE_LENGTH) {
+      throw new Error("Enter a keyword or pattern of 1–256 characters.");
+    }
+    const pattern = rule.type === "keyword" ? rule.pattern.trim() : rule.pattern;
+    if (rule.type === "keyword") {
+      if (!pattern.replace(/[\s\u00ad\u0300-\u036f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")) {
+        throw new Error("Enter a visible keyword.");
+      }
+    } else {
+      let regex;
+      try { regex = new RegExp(pattern, "i"); }
+      catch { throw new Error("Invalid regular expression."); }
+
+      // Matching happens on Facebook's UI thread. Limit backtracking before
+      // testing any input, including rules restored from a backup.
+      const operators = pattern.replace(/\[(?:\\.|[^\]\\])*\]|\\(?![1-9]|k<)./g, "_").replaceAll("(?:", "(");
+      // A final "+" is equivalent to matching its atom once for a boolean
+      // test. Keep patterns such as /order.*\d+/ without allowing /a+a+b/.
+      const repeats = operators.replace(/([+*?]|\{\d+,?\d*\})\?/g, "$1")
+        .replace(/\+$/, "").match(/[+*?]|\{\d+,\d*\}/g) || [];
+      if (/\\(?:[1-9]|k<)|\(\?|\)[+*?{]/.test(operators) || repeats.length > 1 ||
+          (operators.match(/\|/g) || []).length > 8 ||
+          [...operators.matchAll(/\{(\d+)(?:,(\d*))?\}/g)].some(([, min, max]) => min > 256 || max > 256)) {
+        throw new Error("Simplify this pattern. Avoid repeated groups, lookarounds and multiple variable repeats.");
+      }
+      if (regex.test("") || regex.exec("x")?.[0] === "") {
+        throw new Error("This pattern matches empty text. Use a more specific pattern.");
+      }
+    }
+    return { type: rule.type, pattern };
+  }
+
+  function sameRule(a, b) {
+    return a?.type === b.type && typeof a.pattern === "string" &&
+      (a.type === "regex" ? a.pattern === b.pattern : a.pattern.trim().toLowerCase() === b.pattern.toLowerCase());
+  }
+
+  function sanitizeCustomRules(value) {
+    if (!Array.isArray(value)) return [];
+    const rules = [];
+    for (const entry of value.slice(0, MAX_CUSTOM_RULES)) {
+      try {
+        const rule = validateCustomRule(entry);
+        if (!rules.some((existing) => sameRule(existing, rule))) rules.push(rule);
+      } catch {
+        // Invalid legacy rules must not stop the rest of the feed filtering.
+      }
+    }
+    return rules;
+  }
+
+  function validateBackup(value) {
+    const { version, settings, stats, customRules } = value || {};
+    const fields = ["version", "settings", "stats"];
+    if (version === 2) fields.push("customRules");
+    // The earliest v1 exports predate privacy, video, indicator and custom counts.
+    const required = FEATURES.filter(({ key, group }) =>
+      version === 2 || group === "feed" || group === "distractions" || key === "cleanMode");
+    if (![1, 2].includes(version) || Object.keys(value).some((key) => !fields.includes(key)) ||
+        !sanitizeFeatureChanges(settings) || required.some(({ key }) => !Object.hasOwn(settings, key)) ||
+        !stats || typeof stats !== "object" || Array.isArray(stats) ||
+        Object.keys(DEFAULT_STATS).some((key) => !(version === 1 && key === "custom") && !Object.hasOwn(stats, key)) ||
+        Object.entries(stats).some(([key, count]) =>
+          !Object.hasOwn(DEFAULT_STATS, key) || !Number.isSafeInteger(count) || count < 0) ||
+        Array.isArray(value)) {
+      throw new Error("That file is not a valid Quiet Feed backup.");
+    }
+    const backup = { version, settings: mergeSettings(settings), stats: mergeStats(stats) };
+    if (version === 2) {
+      backup.customRules = sanitizeCustomRules(customRules);
+      if (!Array.isArray(customRules) || backup.customRules.length !== customRules.length) {
+        throw new Error("This backup contains invalid, duplicate or too many custom rules.");
+      }
+    }
+    return backup;
   }
 
   function isFeatureKey(key) {
@@ -204,10 +305,12 @@
     return Object.fromEntries(entries);
   }
 
-  function isFacebookUrl(url) {
+  function isFacebookUrl(value) {
+    if (typeof value !== "string" || value.length > 16384) return false;
     try {
-      const hostname = new URL(url).hostname;
-      return hostname === "www.facebook.com" || hostname === "web.facebook.com" || hostname === "m.facebook.com";
+      const url = new URL(value);
+      return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+        ["www.facebook.com", "web.facebook.com", "m.facebook.com"].includes(url.hostname);
     } catch {
       return false;
     }
@@ -216,7 +319,7 @@
   function isPrivacyUrl(value) {
     try {
       const url = new URL(value);
-      return url.protocol === "https:" && (
+      return url.protocol === "https:" && !url.username && !url.password && !url.port && (
         isFacebookUrl(value) ||
         url.hostname === "messenger.com" ||
         url.hostname === "www.messenger.com"
@@ -282,20 +385,11 @@
     };
   }
 
-  function pruneDisconnectedEntries(entries, onPrune) {
-    let pruned = 0;
-    entries.forEach((value, element) => {
-      if (element?.isConnected) return;
-      onPrune?.(value, element);
-      entries.delete(element);
-      pruned += 1;
-    });
-    return pruned;
-  }
-
   const api = Object.freeze({
     STORAGE_KEYS,
     SCHEMA_VERSION,
+    MAX_CUSTOM_RULES,
+    MAX_LOG_ENTRIES,
     FEATURES,
     DEFAULT_SETTINGS,
     DEFAULT_STATS,
@@ -304,13 +398,16 @@
     isFeatureKey,
     sanitizeFeatureChanges,
     sanitizeLogEntries,
+    validateCustomRule,
+    sameRule,
+    sanitizeCustomRules,
+    validateBackup,
     isFacebookUrl,
     isPrivacyUrl,
     isMediaUrl,
     videoFilename,
     createSerialExecutor,
     createLogger,
-    pruneDisconnectedEntries,
   });
 
   global.QuietFeed = api;
