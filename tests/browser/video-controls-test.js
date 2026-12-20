@@ -3,59 +3,42 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const http = require("node:http");
-const { spawn } = require("node:child_process");
-const { connect } = require("./popup-sizing-test");
+const executablePath = require("./chromium-path");
+const { chromium } = require("playwright");
 const root = path.resolve(__dirname, "../..");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
-  const server = http.createServer((request, response) => {
-    const url = new URL(request.url, "http://localhost");
-    const file = path.resolve(root, `.${decodeURIComponent(url.pathname)}`);
-    if (path.relative(root, file).startsWith("..") || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-      response.writeHead(404); response.end(); return;
-    }
-    const ext = path.extname(file);
-    response.setHeader("Content-Type", ({ ".js": "text/javascript", ".css": "text/css", ".html": "text/html" })[ext] || "application/octet-stream");
-    let data = fs.readFileSync(file);
-    if (ext === ".html" && url.searchParams.has("noBridge")) {
-      data = data.toString().replace('<script src="../../src/video-page.js"></script>', "");
-    }
-    if (ext === ".html" && url.searchParams.has("noVideoHelper")) {
-      data = data.toString().replace('<script src="../../src/shared/video.js"></script>', "");
-    }
-    response.end(data);
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "quiet-feed-video-controls-"));
-  const chrome = spawn(require("./chromium-path"),
-    ["--headless=new", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
-    { windowsHide: true, stdio: "ignore" });
-  let browser, page;
+  const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    const portFile = path.join(profile, "DevToolsActivePort");
-    for (let i = 0; i < 100 && !fs.existsSync(portFile); i++) await wait(100);
-    const [port, endpoint] = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
-    browser = await connect(`ws://127.0.0.1:${port}${endpoint}`);
-    const { targetId } = await browser.call("Target.createTarget", { url: "about:blank" });
-    page = await connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`);
-    const scriptErrors=[];
-    page.socket.addEventListener('message',({data})=>{
-      const message=JSON.parse(String(data));
-      if(message.method==='Runtime.exceptionThrown') scriptErrors.push(message.params.exceptionDetails);
+    const tab = await browser.newPage({ viewport: { width: 420, height: 720 } });
+    const scriptErrors = [];
+    tab.on("pageerror", (error) => scriptErrors.push(error.message));
+    // Serve the fixture in-process, including all of its scripts. Wait for
+    // the test document to load before querying the first video control.
+    const fixture = "https://fixture.test/tests/browser/video-test.html";
+    await tab.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== "https://fixture.test" || !/^\/(src|tests\/browser)\//.test(url.pathname)) return route.abort();
+      const file = path.resolve(root, "." + url.pathname);
+      if (!file.endsWith(".html")) return route.fulfill({ path: file });
+      let body = fs.readFileSync(file, "utf8");
+      if (url.searchParams.has("noBridge")) body = body.replace('<script src="../../src/video-page.js"></script>', "");
+      if (url.searchParams.has("noVideoHelper")) body = body.replace('<script src="../../src/shared/video.js"></script>', "");
+      return route.fulfill({ contentType: "text/html", body });
     });
-    await page.call('Runtime.enable');
-    await page.call("Emulation.setDeviceMetricsOverride", { width: 420, height: 720, deviceScaleFactor: 1, mobile: false });
+    const page = await tab.context().newCDPSession(tab);
     const evaluate = async (expression) => {
-      const result = await page.call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      const result = await page.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
       if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
       return result.result.value;
     };
     async function until(expression, timeout = 5000) {
       const deadline = Date.now() + timeout;
       while (!(await evaluate(expression))) {
-        if (Date.now() > deadline) throw new Error(`Timed out: ${expression}`);
+        if (scriptErrors.length) throw new Error(scriptErrors.join("\n"));
+        if (Date.now() > deadline) throw new Error(`Timed out on ${tab.url()}: ${expression}`);
         await wait(50);
       }
     }
@@ -71,10 +54,10 @@ async function main() {
         return document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)===host;
       })()`);
       const box = await evaluate(`(()=>{const r=(${expression}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
-      await page.call("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...box });
-      await page.call("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...box });
+      await page.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...box });
+      await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...box });
     }
-    await page.call("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/tests/browser/video-test.html?noBridge=1` });
+    await tab.goto(fixture + "?noBridge=1");
     await until(`!!document.querySelector('[data-qf-video-control="button"]')`);
     assert.equal(await evaluate(`Object.entries(fixtureVideoLayout).every(([id, before]) => {
       const after = document.getElementById(id).getBoundingClientRect();
@@ -100,7 +83,7 @@ async function main() {
     assert.match(await evaluate(`${menu}.querySelector('.status').textContent`), /didn’t respond/);
     assert.equal(await evaluate(`${menu}.querySelector('.menu').getAttribute('aria-busy')`), "false");
     console.log("Missing page bridge leaves loading within three seconds and offers retry.");
-    const emptyShot = await page.call("Page.captureScreenshot", { format: "png" });
+    const emptyShot = await page.send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(profile, "unavailable.png"), Buffer.from(emptyShot.data, "base64"));
     // Restore the actual MAIN-world handler, then retry without closing the menu.
     await evaluate(fs.readFileSync(path.join(root, "src/video-page.js"), "utf8"));
@@ -111,21 +94,21 @@ async function main() {
     await until(`${menu}.querySelector('.status').textContent.includes('Download started')`);
     assert.match(await evaluate(`document.querySelector('#result').textContent`),
       /Trang thử nghiệm - Fixture video - 123 - SD\.mp4/);
-    const screenshot = await page.call("Page.captureScreenshot", { format: "png" });
+    const screenshot = await page.send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(profile, "ready.png"), Buffer.from(screenshot.data, "base64"));
     await click(`${menu}.querySelector('.dismiss')`);
     assert.equal(await evaluate(`${trigger}.getAttribute('aria-expanded')`), "false");
     assert.equal(await evaluate(`document.querySelector('[data-qf-video-control="menu"]') === null`), true);
     console.log("Retry recovers SD/HD/DASH/audio choices; trusted download and close clicks pass.");
     for (const layout of ["flex", "grid"]) {
-      await page.call("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/tests/browser/video-test.html?layout=${layout}` });
+      await tab.goto(fixture + "?layout=" + layout);
       await until(`!!document.querySelector('[data-qf-video-control="button"]')`);
       assert.equal(await evaluate(`Object.entries(fixtureVideoLayout).every(([id,before])=>{
         const after=document.getElementById(id).getBoundingClientRect();return after.top===before.top&&after.height===before.height;
       })`), true, `${layout} gap layout remains unchanged by the download anchor`);
     }
     for(const width of [320,420,768]) {
-      await page.call("Emulation.setDeviceMetricsOverride", {width,height:600,deviceScaleFactor:1,mobile:false});
+      await page.send("Emulation.setDeviceMetricsOverride", {width,height:600,deviceScaleFactor:1,mobile:false});
       for(const theme of ['light','dark']) {
         await evaluate(`chrome.storage.local.set({quietFeedTheme:'${theme}'})`);
         await checkRoundPosition();
@@ -137,14 +120,12 @@ async function main() {
         assert.equal(await evaluate(`getComputedStyle(${menu}.querySelector('.menu')).backgroundColor`),
           theme==='dark'?'rgb(36, 37, 38)':'rgb(255, 255, 255)');
         if(width===320) {
-          const shot=await page.call('Page.captureScreenshot',{format:'png'});
+          const shot=await page.send('Page.captureScreenshot',{format:'png'});
           fs.writeFileSync(path.join(profile,`menu-${theme}-320.png`),Buffer.from(shot.data,'base64'));
         }
         await click(`${menu}.querySelector('.dismiss')`);
       }
     }
-    await page.call('Network.enable');
-    await page.call('Network.setBlockedURLs',{urls:['*://*.fbcdn.net/*']});
     await evaluate(`(()=>{
       const shell=document.querySelector('#fixture-player-shell');shell.style.display='block';
       const video=document.createElement('video');video.preload='none';video.src='https://video.fbcdn.net/fixture.mp4';
@@ -169,7 +150,7 @@ async function main() {
     await until(`${menu}.querySelector('.status').textContent.includes('Download started')`);
     assert.match(await evaluate(`document.querySelector('#result').textContent`),
       /Nguyễn An - Chuyến đi Đà Lạt\.mp4/);
-    await page.call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await page.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
     assert.equal(await evaluate(`document.querySelector('[data-qf-video-control="menu"]')===null`),true);
     console.log('Flex/grid spacing, direct player layout, light/dark menus at 320/420/768px, and Escape passed.');
     // Reels can render multiple Relay hooks after the direct player appears.
@@ -227,7 +208,7 @@ async function main() {
     await until(`${menu}.querySelector('.status').textContent.includes('Download started')`);
     assert.match(await evaluate(`document.querySelector('#result').textContent`), /Yến Vy - Nắng sớm\.mp4/);
     console.log('Feed row captions and h4 authors stay scoped to the correct post.');
-    await page.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/tests/browser/video-test.html?noBridge=1&noVideoHelper=1`});
+    await tab.goto(fixture + "?noBridge=1&noVideoHelper=1");
     await until("document.readyState==='complete' && !!document.querySelector('#fixture-player-shell')");
     assert.equal(await evaluate('typeof globalThis.QuietFeedVideo'),'undefined');
     await evaluate(`(()=>{
@@ -244,10 +225,7 @@ async function main() {
     console.log('Startup without QuietFeedVideo still supports the direct video control and download menu.');
     console.log("Screenshots:", profile);
   } finally {
-    page?.socket.close();
-    if (browser) { await browser.call("Browser.close").catch(() => {}); browser.socket.close(); }
-    if (chrome.exitCode === null) chrome.kill();
-    server.close();
+    await browser.close();
   }
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });
